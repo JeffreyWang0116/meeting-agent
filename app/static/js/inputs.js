@@ -645,7 +645,7 @@ function noteRecognisedNames(names) {
   showNotice(`已用預錄的聲音樣本認出：${fresh.join("、")}。結束分析時會把逐字稿的講者代號換成姓名。`);
 }
 
-async function postLiveChunk(blob, offsetSeconds, overlapSeconds) {
+async function postLiveChunk(blob, offsetSeconds, overlapSeconds, seq) {
   const ext = blob.type.includes("mp4") ? ".mp4" : ".webm";
   const form = new FormData();
   form.append("file", blob, "chunk" + ext);
@@ -653,13 +653,16 @@ async function postLiveChunk(blob, offsetSeconds, overlapSeconds) {
   if (offsetSeconds != null) form.append("offset", offsetSeconds);
   // 本段開頭與前一段重疊了幾秒，後端據此濾掉被轉錄兩次的那幾行
   if (overlapSeconds) form.append("overlap", overlapSeconds);
+  // 錄音序號：回應在網路上掉了而重送時，後端靠它認出同一段、不再轉一次；
+  // 結束時才補送成功的段也靠它排回原本的位置，而不是接在逐字稿最後
+  form.append("seq", seq);
   const r = await api.liveChunk(liveSessionId, form);
   if (r.transcript) liveTranscriptText = r.transcript;
   if (r.text) appendCaption(r.text, r.translation);
   noteRecognisedNames(r.names);
 }
 
-async function uploadLiveChunk(blob, offsetSeconds, overlapSeconds) {
+async function uploadLiveChunk(blob, offsetSeconds, overlapSeconds, seq) {
   // uploadsInFlight 要涵蓋整個重試過程：結束會議時會等它歸零才送出分析，
   // 不然重試中的那一段就趕不上，等於還是掉了
   uploadsInFlight++;
@@ -667,13 +670,13 @@ async function uploadLiveChunk(blob, offsetSeconds, overlapSeconds) {
   try {
     for (let attempt = 0; ; attempt++) {
       try {
-        await postLiveChunk(blob, offsetSeconds, overlapSeconds);
+        await postLiveChunk(blob, offsetSeconds, overlapSeconds, seq);
         return;
       } catch (e) {
         if (attempt >= RETRY_DELAYS_MS.length || !worthRetrying(e)) {
           // 還沒放棄：排進佇列，結束會議前會再試一輪
           if (pendingChunks.length < MAX_PENDING_CHUNKS) {
-            pendingChunks.push({ blob, offsetSeconds, overlapSeconds });
+            pendingChunks.push({ blob, offsetSeconds, overlapSeconds, seq });
           } else {
             droppedChunks++;
           }
@@ -694,7 +697,7 @@ async function flushPendingChunks() {
   pendingChunks = [];
   const stillFailed = [];
   for (const c of queue) {
-    try { await postLiveChunk(c.blob, c.offsetSeconds, c.overlapSeconds); }
+    try { await postLiveChunk(c.blob, c.offsetSeconds, c.overlapSeconds, c.seq); }
     catch (e) { stillFailed.push(c); }
   }
   return stillFailed.length + droppedChunks;
@@ -736,6 +739,7 @@ function recordSegment(scheduled) {
   liveRecorder = recorder;
   liveRecorders.push(recorder);
   const segStart = Math.floor((Date.now() - liveStartTime) / 1000);  // 本段在整場中的開始秒數
+  const seq = liveSegIndex;  // 錄音序號，見 postLiveChunk
   // 只有「重疊計時器排定的下一段」開頭才真的與前一段重疊。第一段沒有前段，
   // 中斷後補接的那一段也沒有（前一段早就停了）——那兩種情況記成 3 秒的話，
   // 後端會把開頭三秒當成重複刪掉，那幾句就真的消失了
@@ -751,7 +755,7 @@ function recordSegment(scheduled) {
     if (liveRecording && !liveRecorders.length) recordSegment();
     const blob = new Blob(chunks, { type: recorder.mimeType });
     if (blob.size > 0) {
-      uploadLiveChunk(blob, segStart, overlap);
+      uploadLiveChunk(blob, segStart, overlap, seq);
     } else if (overlap) {
       // 排程開的那一顆錄出空白：同上，之後不再重疊（這一段已經賠掉了）
       overlapWorks = false;

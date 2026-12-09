@@ -1715,6 +1715,9 @@ def create_app(
         # 本段開頭與前一段重疊了幾秒。前端刻意讓兩個錄音器重疊一小段，一句話
         # 才不會被硬切點剁成兩半；重疊處會被轉錄兩次，後端依絕對時間濾掉
         overlap: Optional[float] = Form(None),
+        # 本段的錄音序號：回應掉了而重送同一段時，後端靠它認出來不再轉一次，
+        # 晚到的段也靠它排回錄音順序
+        seq: Optional[int] = Form(None),
     ):
         limit("live_chunk")
         suffix = Path(file.filename or "chunk.webm").suffix or ".webm"
@@ -1728,6 +1731,7 @@ def create_app(
                 offset_seconds=offset,
                 user=current_user(),
                 overlap_seconds=overlap,
+                seq=seq,
             )
         except SessionNotFound as exc:
             raise HTTPException(status_code=404, detail=str(exc))

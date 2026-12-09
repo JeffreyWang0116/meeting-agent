@@ -80,6 +80,18 @@ class LiveSession:
     # 整場重標進行中時設下的旗標，做完（成功或失敗）才 set。長會議要跑好幾分鐘，
     # 期間斷線重按「重試分析」的請求等它，而不是再建一次 voiceprint（按個計費）
     diarize_done: threading.Event | None = None
+    # 前端給的錄音序號（seq）→ 配到的 index，以及反查。index 是「到達順序」，
+    # 補送成功的段會晚到很多；串逐字稿、整場重標都要照錄音順序排，同一個 seq
+    # 重送（第一次的回應在網路上掉了，伺服器其實已轉好）也靠它認出來不再轉一次
+    seq_index: dict[int, int] = field(default_factory=dict)
+    index_seq: dict[int, int] = field(default_factory=dict)
+
+    def recording_order(self) -> list[int]:
+        """parts 的 index 依錄音順序排。舊版前端沒給 seq，到達順序就是錄音順序。"""
+        return sorted(range(len(self.parts)), key=lambda i: self.index_seq.get(i, i))
+
+    def ordered_parts(self) -> list[str | None]:
+        return [self.parts[i] for i in self.recording_order()]
 
 
 class LiveSessionManager:
@@ -175,12 +187,16 @@ class LiveSessionManager:
         offset_seconds: float | None = None,
         user: str = DEFAULT_USER,
         overlap_seconds: float | None = None,
+        seq: int | None = None,
     ) -> dict:
         """收下一段音訊並轉錄。
 
         overlap_seconds：本段開頭與前一段重疊了幾秒。前端刻意讓兩個錄音器
         重疊一小段，一句話才不會被硬切點剁成兩半；重疊處會被轉錄兩次，
         這裡依絕對時間濾掉重複的行。
+
+        seq：這段在錄音中的序號。同一個 seq 已經收過（轉好或還在轉）就不再轉，
+        回傳目前的狀態——前端只有在沒收到回應時才會重送。
         """
         session = self._get(session_id, user)
         # 配位＋佔槽＋算提示，全在鎖內完成，避免多段並發時互相踩踏
@@ -188,9 +204,19 @@ class LiveSessionManager:
             if session.closed:
                 raise ValueError("此聆聽 session 已結束，無法再加入音訊")
             session.last_active = self._now()  # 長會議不能被自己的 TTL 清掉
+            if seq is not None and seq in session.seq_index:
+                return {
+                    "text": session.parts[session.seq_index[seq]] or "",
+                    "translation": None,
+                    "transcript": _join(session.ordered_parts()),
+                    "names": dict(session.voice_result),
+                }
             index = session.chunk_count
             session.chunk_count += 1
             session.parts.append(None)
+            if seq is not None:
+                session.seq_index[seq] = index
+                session.index_seq[index] = seq
             hint = _chunk_hint(session)
 
         chunk_path = session.dir / f"chunk_{index:03d}{suffix}"
@@ -200,7 +226,18 @@ class LiveSessionManager:
             session.chunk_paths[index] = chunk_path
             session.timing[index] = (offset_seconds, float(overlap_seconds or 0.0))
 
-        text = self._transcribe(chunk_path, hint, session.user).strip()
+        try:
+            text = self._transcribe(chunk_path, hint, session.user).strip()
+        except Exception:
+            # 讓前端能用同一個 seq 重送；這次的音檔也不留，不然整場重標會把
+            # 同一段聲音串接兩次
+            with self._lock:
+                session.chunk_paths.pop(index, None)
+                session.timing.pop(index, None)
+                if session.index_seq.pop(index, None) is not None:
+                    session.seq_index.pop(seq, None)
+            chunk_path.unlink(missing_ok=True)
+            raise
         if text:
             text = shift_timestamps(text, offset_seconds)
             # 重疊的那幾秒前一段已經轉過，依絕對時間濾掉，逐字稿才不會出現
@@ -214,7 +251,7 @@ class LiveSessionManager:
             session.parts[index] = text
             if text:
                 collect_speakers(text, session.speakers)
-            transcript = _join(session.parts)
+            transcript = _join(session.ordered_parts())
             start_match = self._should_early_match_locked(session)
             if start_match:
                 session.voice_matching = True
@@ -307,7 +344,7 @@ class LiveSessionManager:
     def transcript(self, session_id: str, user: str = DEFAULT_USER) -> str:
         with self._lock:
             self._prune_locked()
-            return _join(self._get_locked(session_id, user).parts)
+            return _join(self._get_locked(session_id, user).ordered_parts())
 
     def _get_locked(self, session_id: str, user: str = DEFAULT_USER) -> LiveSession:
         session = self._sessions.get(session_id)
@@ -425,14 +462,15 @@ class LiveSessionManager:
 
     def _diarize_once(self, session: LiveSession) -> dict[str, str] | None:
         with self._lock:
-            transcript = _join(session.parts)
+            transcript = _join(session.ordered_parts())
             timing = dict(session.timing)
             paths = dict(session.chunk_paths)
+            order = session.recording_order()
             enrollments = list(session.enrollments)
         if not transcript.strip():
             return None
         pieces = []
-        for index in sorted(paths):
+        for index in (i for i in order if i in paths):
             offset, overlap = timing.get(index, (None, 0.0))
             # 沒 offset＝舊版前端，逐字稿的時間戳已經被剝掉，分群結果對不回任何一行
             if offset is None:
@@ -508,7 +546,7 @@ class LiveSessionManager:
             transcript = (
                 session.diarized_transcript
                 if session.diarized_transcript is not None
-                else _join(session.parts)
+                else _join(session.ordered_parts())
             )
         # 錄音段與聲音樣本都不再需要，刪掉整個 session 目錄釋放磁碟（雲端暫時性
         # 磁碟很小）。聲紋是生物特徵資料，不落地保存也省掉一整類隱私問題

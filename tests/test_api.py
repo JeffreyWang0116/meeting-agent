@@ -1120,6 +1120,17 @@ def test_live_chunk_drops_the_overlapping_seconds(tmp_path):
     assert body["transcript"].count("大家好") == 1
 
 
+def test_live_chunk_resent_with_same_seq_is_not_duplicated(tmp_path):
+    """回應在網路上掉了、前端重送同一段：逐字稿不能多出一份。"""
+    tr = LabelledTranscriber(["[0:01] 講者A：大家好", "[0:01] 講者A：大家好（重轉）"])
+    c = _live_app(tmp_path, tr)
+    sid = c.post("/api/live/start").json()["session_id"]
+    _chunk(c, sid, offset="0", seq="0")
+    body = _chunk(c, sid, offset="0", seq="0").json()
+
+    assert body["transcript"] == "[0:01] 講者A：大家好"
+
+
 def test_live_finish_reports_who_was_recognised_and_who_was_not(tmp_path):
     """預錄了 2 位只認出 1 位時，使用者要知道是哪一位沒認出來。
 

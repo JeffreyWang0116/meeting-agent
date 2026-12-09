@@ -913,3 +913,80 @@ def test_active_count_skips_finished_and_idle_sessions(tmp_path):
 
     clock["t"] = LiveSessionManager.ACTIVE_WINDOW_SECONDS + 1
     assert mgr.active_count() == 0
+
+
+# ---- 重送的段：同一段不轉兩次、遲到的段照錄音順序歸位 ----
+# 實際踩到：某段的回應在網路上掉了（伺服器其實已轉好），前端當成失敗、結束時補送，
+# 後端又依「到達順序」配了最後一格——逐字稿結尾多出一份前面時間段的內容。
+
+class FlakyTranscriber(FakeTranscriber):
+    """第一次呼叫丟例外，之後照常。"""
+
+    def __init__(self, texts):
+        super().__init__(texts)
+        self.failed = False
+
+    def transcribe(self, path, on_progress=None, user=None):
+        if not self.failed:
+            self.failed = True
+            raise RuntimeError("Gemini 503")
+        return super().transcribe(path)
+
+
+def test_resent_chunk_is_not_transcribed_twice(tmp_path):
+    tr = FakeTranscriber(["[0:01] 講者A：一", "[0:02] 講者B：二", "[0:02] 講者B：二（重轉）"])
+    mgr = LiveSessionManager(tr, tmp_path)
+    sid = mgr.start()
+    mgr.add_chunk(sid, b"a", offset_seconds=0, seq=0)
+    mgr.add_chunk(sid, b"b", offset_seconds=45, seq=1)
+
+    again = mgr.add_chunk(sid, b"b", offset_seconds=45, seq=1)
+
+    assert len(tr.received) == 2
+    assert mgr.transcript(sid) == "[0:01] 講者A：一\n[0:47] 講者B：二"
+    # 前端重送多半是沒收到第一次的回應：把那段的字幕補給它
+    assert again["text"] == "[0:47] 講者B：二"
+    assert len(list((tmp_path / sid).glob("chunk_*"))) == 2
+
+
+def test_late_chunk_takes_its_recording_position(tmp_path):
+    mgr = LiveSessionManager(
+        FakeTranscriber(["[0:01] 講者A：一", "[0:01] 講者A：三", "[0:01] 講者A：二"]), tmp_path
+    )
+    sid = mgr.start()
+    mgr.add_chunk(sid, b"a", offset_seconds=0, seq=0)
+    mgr.add_chunk(sid, b"c", offset_seconds=90, seq=2)
+    mgr.add_chunk(sid, b"b", offset_seconds=45, seq=1)  # 失敗後結束時才補送成功
+
+    assert mgr.transcript(sid) == "[0:01] 講者A：一\n[0:46] 講者A：二\n[1:31] 講者A：三"
+
+
+def test_failed_chunk_can_be_resent_and_is_kept_once(tmp_path):
+    diarizer = FakeLiveDiarizer()
+    mgr = LiveSessionManager(
+        FlakyTranscriber(["[0:01] 講者A：一"]), tmp_path, diarizer=diarizer, spawn=lambda fn: fn()
+    )
+    sid = mgr.start()
+    with pytest.raises(RuntimeError):
+        mgr.add_chunk(sid, b"a", offset_seconds=0, seq=0)
+
+    assert mgr.add_chunk(sid, b"a", offset_seconds=0, seq=0)["text"] == "[0:01] 講者A：一"
+    mgr.diarize_session(sid)
+
+    # 失敗那次的音檔不能留著：整場重標會把同一段聲音串接兩次
+    (_, pieces, _), = diarizer.calls
+    assert len(pieces) == 1
+
+
+def test_diarize_pieces_follow_recording_order(tmp_path):
+    diarizer = FakeLiveDiarizer()
+    mgr = _diarized_mgr(tmp_path, ["[0:01] 講者A：一", "[0:01] 講者A：三", "[0:01] 講者A：二"], diarizer)
+    sid = mgr.start()
+    mgr.add_chunk(sid, b"a", offset_seconds=0, seq=0)
+    mgr.add_chunk(sid, b"c", offset_seconds=90, seq=2)
+    mgr.add_chunk(sid, b"b", offset_seconds=45, seq=1)
+
+    mgr.diarize_session(sid)
+
+    (_, pieces, _), = diarizer.calls
+    assert [p["start"] for p in pieces] == [0.0, 45.0, 90.0]
