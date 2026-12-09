@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { createSilenceWatch, shouldFallbackToDefaultMic, silenceWarning, systemAudioGuide } from "./audioguide.js";
+import { canRecordRemote, canReuseSysStream, createSilenceWatch, needsSystemAudio, shouldFallbackToDefaultMic, silenceWarning, systemAudioGuide } from "./audioguide.js";
 import { $, clearError, currentWorkspace, esc, showError, showNotice } from "./core.js";
 import { markAnalysisStart } from "./result.js";
 import { openMeetingFull, refreshMeetings } from "./meetings.js";
@@ -8,7 +8,7 @@ import { refreshTasks } from "./tasks.js";
 import { showAppNotification } from "./notify.js";
 import { createEta, formatElapsed, formatEta } from "./progress.js";
 import { refreshQuota } from "./settings.js";
-import { PLATFORM, chunkSeconds, correctTypos, meetingTerms, micConstraints, micDeviceId, populateMicDevices, selectedFeatures, sysSourceValue, wantSystemAudio } from "./setup.js";
+import { PLATFORM, chunkSeconds, correctTypos, meetingTerms, micConstraints, micDeviceId, populateMicDevices, populateSysSources, selectedFeatures, sysSourceValue, wantSystemAudio } from "./setup.js";
 import { chatHtml, renderChat } from "./transcript.js";
 
 /* ==================================================================
@@ -390,7 +390,8 @@ async function buildLiveStream(withSystemAudio) {
   }
   if (!withSystemAudio) return liveMicStream;
 
-  liveSysStream = await acquireSystemAudio(sysSourceValue());
+  // 錄對方樣本時開的分享還活著就直接接手，免得開始聆聽時又跳一次分享視窗
+  liveSysStream = takeEnrollSysStream() || await acquireSystemAudio(sysSourceValue());
 
   const Ctx = window.AudioContext || window.webkitAudioContext;
   if (!Ctx) throw new Error("此瀏覽器不支援 Web Audio，無法混合系統音源");
@@ -800,10 +801,12 @@ function recordSegment(scheduled) {
 // 這個功能不存在時相同。錄音失敗或上傳失敗也一律只降級成「維持講者代號」，
 // 絕不擋住聆聽本身——會議內容遠比名字重要。
 //
-// 限制：錄樣本只錄得到本機麥克風。線上會議中「在對面」的人請改用「用音檔」，
-// 上傳一段他的語音訊息當樣本。
+// 線上會議中「在對面」的人按「錄對方」，從系統音源錄（見 recordEnrollment）；
+// 手機收不到其他 App 的聲音，只能改用「用音檔」上傳一段他的語音訊息。
 const ENROLL_SECONDS = 10;  // 太短聲紋特徵不足、太長浪費額度；實測 10 秒足夠
-let enrollPeople = [];      // 依序對應畫面上每一列：{ name, blob }
+const ENROLL_REMOTE_LEAD = 3;  // 線上要先喊對方開口、還有網路延遲，倒數完才開錄
+// source：mic（本機麥克風）、remote（系統音源，線上的對方）、file（上傳的音檔）
+let enrollPeople = [];      // 依序對應畫面上每一列：{ name, blob, source }
 let enrollBusy = false;     // 同時只錄一個人，避免兩列搶同一支麥克風
 // 背景上傳中的樣本。開始聆聽時不等它（等於白掉開場那幾秒），但結束分析前
 // 一定要等到——沒送達的樣本比對不到，那個人就白錄了
@@ -811,6 +814,51 @@ let enrollUploads = null;
 
 function enrollOn() {
   return $("liveEnrollOn").checked;
+}
+
+// 錄對方樣本時開的系統音源。一路留到正式聆聽接手（buildLiveStream），
+// 整場只跳一次分享視窗
+let enrollSys = null;  // { stream, source }
+
+function heldSys() {
+  if (!enrollSys) return null;
+  const t = enrollSys.stream.getAudioTracks()[0];
+  return { source: enrollSys.source, live: Boolean(t && t.readyState === "live") };
+}
+
+function releaseEnrollSys() {
+  if (enrollSys) enrollSys.stream.getTracks().forEach(t => t.stop());
+  enrollSys = null;
+}
+
+// 交給正式聆聽：之後由 releaseLiveStreams 負責關
+function takeEnrollSysStream() {
+  if (!canReuseSysStream(heldSys(), sysSourceValue())) { releaseEnrollSys(); return null; }
+  const s = enrollSys.stream;
+  enrollSys = null;
+  return s;
+}
+
+// 勾起「同時收錄耳機／系統音源」：錄了對方的樣本，正式聆聽卻沒收系統音源，
+// 對方的聲音根本不在錄音裡。觸發 change 讓來源選單照常展開
+function ensureSystemAudioOn() {
+  const box = $("liveSystemAudio");
+  if (box.checked) return false;
+  box.checked = true;
+  box.dispatchEvent(new Event("change"));
+  return true;
+}
+
+async function openRemoteAudio() {
+  // 剛勾起時來源選單是非同步重建的（會還原上次選的回放裝置），等它建好再讀，
+  // 不然這裡讀到「分享畫面」、正式聆聽讀到回放裝置，就沿用不了、又跳一次
+  if (ensureSystemAudioOn()) await populateSysSources(true);
+  const source = sysSourceValue();
+  if (canReuseSysStream(heldSys(), source)) return enrollSys.stream;
+  releaseEnrollSys();
+  const stream = await acquireSystemAudio(source);
+  enrollSys = { stream, source };
+  return stream;
 }
 
 function syncEnrollPeople() {
@@ -864,10 +912,11 @@ async function checkSample(blob) {
 }
 
 // 把一段樣本（錄的或上傳的）收進某一列，順便驗品質
-async function acceptSample(index, blob) {
+async function acceptSample(index, blob, source = "file") {
   const person = enrollPeople[index];
   if (!person || !blob || !blob.size) return;
   person.blob = blob;
+  person.source = source;
   const verdict = await checkSample(blob);
   person.bad = verdict.ok ? "" : verdict.reason;
   renderEnrollRows();
@@ -960,6 +1009,7 @@ function clearEnrollment(index) {
 
 function renderEnrollRows() {
   syncEnrollPeople();
+  const remoteOk = canRecordRemote(PLATFORM, Boolean(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia), sysSourceValue());
   $("liveEnrollList").innerHTML = enrollPeople.map((p, i) => `
     <div class="enroll-row${p.blob ? " done" : ""}${p.bad ? " silent" : ""}">
       <span class="enroll-no">${i + 1}.</span>
@@ -967,21 +1017,25 @@ function renderEnrollRows() {
              placeholder="第 ${i + 1} 位的姓名" value="${esc(p.name)}">
       <button class="ghost" type="button" id="enrollRec${i}">
         <svg class="i-sm" aria-hidden="true"><use href="/static/icons.svg#mic"/></svg>
-        ${p.blob ? "重錄" : "錄音"}
+        ${p.blob && p.source === "mic" ? "重錄" : "錄音"}
       </button>
+      ${remoteOk ? `<button class="ghost" type="button" id="enrollRemote${i}" title="線上會議的對方：從耳機／系統音源錄他的聲音，和正式聆聽收到的音色一致">
+        ${p.blob && p.source === "remote" ? "重錄對方" : "錄對方"}
+      </button>` : ""}
       <button class="ghost" type="button" id="enrollPick${i}" title="改用既有音檔當樣本：線上會議中在對面的人，可以傳一段語音訊息給你">用音檔</button>
       <input type="file" class="enroll-file" id="enrollFile${i}" accept="audio/*">
       ${p.blob ? `
       <button class="ghost" type="button" id="enrollPlay${i}" title="試聽這段樣本">試聽</button>
       <button class="ghost" type="button" id="enrollDel${i}" title="刪掉這段樣本">清除</button>` : ""}
       <span class="enroll-state" id="enrollState${i}">${
-        p.bad ? esc(p.bad) : p.blob ? "已錄好" : "未錄"
+        p.bad ? esc(p.bad) : p.blob ? (p.source === "remote" ? "已錄好（對方）" : "已錄好") : "未錄"
       }</span>
     </div>`).join("");
   enrollPeople.forEach((p, i) => {
     // 姓名寫回資料模型，重繪（換人數、錄完音）時才不會把使用者打的字弄丟
     $(`enrollName${i}`).addEventListener("input", e => { p.name = e.target.value; });
-    $(`enrollRec${i}`).addEventListener("click", () => recordEnrollment(i));
+    $(`enrollRec${i}`).addEventListener("click", () => recordEnrollment(i, false));
+    if (remoteOk) $(`enrollRemote${i}`).addEventListener("click", () => recordEnrollment(i, true));
     $(`enrollPick${i}`).addEventListener("click", () => $(`enrollFile${i}`).click());
     $(`enrollFile${i}`).addEventListener("change", e => {
       const file = e.target.files && e.target.files[0];
@@ -1001,8 +1055,9 @@ function renderEnrollRows() {
 }
 
 // 固定錄 ENROLL_SECONDS 秒後自動停止：比「按開始再按停止」少一半操作，
-// 也保證每個人的樣本長度一致，聲紋比對的條件才公平
-async function recordEnrollment(index) {
+// 也保證每個人的樣本長度一致，聲紋比對的條件才公平。
+// remote＝線上的對方：只錄系統音源、不混麥克風，免得把這邊的人聲與環境音錄進他的樣本
+async function recordEnrollment(index, remote) {
   if (enrollBusy || liveRecording) return;
   // 旗標要在第一個 await 之前就立起來：檢查與設定之間隔著 getUserMedia 的話，
   // 連點兩列會同時通過檢查，兩個錄音器一起搶麥克風——正是這個旗標要防的事
@@ -1016,14 +1071,34 @@ async function recordEnrollment(index) {
   const availErr = micAvailabilityError();
   if (availErr) { showError(availErr); release(); return; }
   let stream;
-  try {
-    stream = await openMic();
-  } catch (e) {
-    showError("無法使用麥克風錄製聲音樣本：" + micPermissionMessage(e));
-    release();
-    return;
+  if (remote) {
+    try {
+      // 只拿音軌：分享畫面的串流帶著（已停用的）畫面軌，MediaRecorder 會把它錄成影片
+      stream = new MediaStream((await openRemoteAudio()).getAudioTracks());
+    } catch (e) {
+      showError("無法取得耳機／系統音源錄對方的聲音：" + e.message);
+      release();
+      return;
+    }
+  } else {
+    try {
+      stream = await openMic();
+    } catch (e) {
+      showError("無法使用麥克風錄製聲音樣本：" + micPermissionMessage(e));
+      release();
+      return;
+    }
+    populateMicDevices(false);  // 授權後裝置名稱才看得到
   }
-  populateMicDevices(false);  // 授權後裝置名稱才看得到
+  if (remote) {
+    // 倒數期間就開音量表：對方一開口就看得到有沒有聲音進來
+    startMeter(stream, false);
+    for (let n = ENROLL_REMOTE_LEAD; n > 0; n--) {
+      const s = $(`enrollState${index}`);
+      if (s) s.textContent = `請對方準備開口 ${n}`;
+      await new Promise(r => setTimeout(r, 1000));
+    }
+  }
   const chunks = [];
   const mime = pickMime();
   const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
@@ -1038,13 +1113,14 @@ async function recordEnrollment(index) {
     // 被重繪掉的節點，而且每重錄一次就多疊一個計時器
     clearInterval(tick);
     stopMeter();
-    stream.getTracks().forEach(t => t.stop());  // 立刻還回麥克風，別佔著
-    await acceptSample(index, new Blob(chunks, { type: rec.mimeType }));
+    // 立刻還回麥克風，別佔著。系統音源不關：分享要留給下一位與正式聆聽沿用
+    if (!remote) stream.getTracks().forEach(t => t.stop());
+    await acceptSample(index, new Blob(chunks, { type: rec.mimeType }), remote ? "remote" : "mic");
     release();
     renderEnrollRows();
   };
   rec.start();
-  startMeter(stream, false);  // 串流由 onstop 統一關，音量表不要重複關
+  if (!remote) startMeter(stream, false);  // 串流由 onstop 統一關，音量表不要重複關
   let left = ENROLL_SECONDS;
   state.textContent = `錄音中 ${left}`;
   tick = setInterval(() => {
@@ -1109,6 +1185,7 @@ async function uploadEnrollments(sessionId) {
 $("liveEnrollOn").addEventListener("change", () => {
   $("liveEnrollBox").style.display = enrollOn() ? "" : "none";
   if (enrollOn()) { renderEnrollRows(); populateMicDevices(false); }
+  else releaseEnrollSys();  // 不預錄了，分享別一直開著
 });
 $("liveEnrollCount").addEventListener("change", renderEnrollRows);
 
@@ -1139,6 +1216,8 @@ $("btnLiveStart").addEventListener("click", async () => {
   const availErr = micAvailabilityError();
   if (availErr) { showError(availErr); return; }
   if (!confirmRecordingConsent()) return;
+  if (enrollOn() && needsSystemAudio(enrollPeople) && ensureSystemAudioOn())
+    showNotice("有與會者的樣本是從耳機／系統音源錄的，已自動勾選「同時收錄耳機／系統音源」，否則對方的聲音不會錄進來。");
   try {
     liveStream = await buildLiveStream(wantSystemAudio());
   } catch (e) { releaseLiveStreams(); showError(e.message); return; }

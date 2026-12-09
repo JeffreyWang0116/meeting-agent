@@ -146,3 +146,38 @@ def test_unlabeled_baseline_is_not_compared():
     before = [dev("", ""), dev("", "")]
     after = [dev("a1", "內建麥克風"), dev("u2", "USB Microphone")]
     assert call("addedDevices", before, after) == []
+
+
+# ---- 預錄對方的聲音（線上會議） ----
+# 線上與會者在正式錄音裡是從系統音源進來的（經過會議軟體壓縮），樣本也從同一條
+# 錄，才跟正式錄音的音色一致；比請對方另外用手機錄語音訊息更接近實際錄到的聲音。
+
+@pytest.mark.parametrize("platform, has_display, source, expected", [
+    ("windows", True, "display", True),
+    ("mac", True, "display", True),
+    ("windows", False, "display", False),   # 不支援分享畫面、又沒有回放裝置
+    ("windows", False, "dev-loop", True),   # 回放裝置走 getUserMedia，不需要分享畫面
+    ("android", True, "display", False),    # 手機收不到其他 App 的聲音
+    ("ios", True, "dev-loop", False),
+])
+def test_can_record_remote_only_on_desktop_with_a_capture_path(platform, has_display, source, expected):
+    assert call("canRecordRemote", platform, has_display, source) is expected
+
+
+@pytest.mark.parametrize("held, source, expected", [
+    (None, "display", False),
+    ({"source": "display", "live": True}, "display", True),
+    ({"source": "display", "live": False}, "display", False),   # 使用者按了「停止分享」
+    ({"source": "display", "live": True}, "dev-loop", False),  # 中途換了來源就重開
+])
+def test_shared_system_audio_is_reused_only_while_live_and_same_source(held, source, expected):
+    """錄樣本時開的分享要一路沿用到正式聆聽，整場只跳一次分享視窗。"""
+    assert call("canReuseSysStream", held, source) is expected
+
+
+def test_remote_samples_require_system_audio_during_listening():
+    """錄了對方的樣本、正式聆聽卻沒收系統音源，對方的聲音根本不在錄音裡，整場認不出人。"""
+    assert call("needsSystemAudio", [{"blob": True, "source": "mic"}]) is False
+    assert call("needsSystemAudio", [{"blob": None, "source": "remote"}]) is False  # 按了卻沒錄成
+    assert call("needsSystemAudio", [{"blob": True, "source": "mic"}, {"blob": True, "source": "remote"}]) is True
+    assert call("needsSystemAudio", []) is False

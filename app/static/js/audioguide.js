@@ -95,4 +95,25 @@ function createSilenceWatch({ seconds = 20, quietRms = 0.003 } = {}) {
   };
 }
 
-export { addedDevices, createSilenceWatch, detectPlatform, loopbackSetupHint, shouldFallbackToDefaultMic, silenceWarning, systemAudioGuide };
+// ---- 預錄對方的聲音（線上會議） ----
+// 線上與會者在正式錄音裡是從系統音源進來的，樣本也從同一條錄，音色才一致。
+
+// 這台裝置能不能錄對方：手機收不到其他 App 的聲音；桌機要嘛有回放裝置
+// （getUserMedia 直接錄），要嘛支援分享畫面擷取
+function canRecordRemote(platform, hasDisplayMedia, source) {
+  if (platform === "ios" || platform === "android") return false;
+  return (source && source !== "display") || Boolean(hasDisplayMedia);
+}
+
+// 錄樣本時開的系統音源能不能沿用：還活著、而且來源沒換。沿用才不會每錄一個人
+// 就跳一次分享視窗、開始聆聽時又再跳一次
+function canReuseSysStream(held, source) {
+  return Boolean(held && held.live && held.source === source);
+}
+
+// 有人的樣本是從系統音源錄的，正式聆聽就一定要收系統音源，不然對方的聲音不在錄音裡
+function needsSystemAudio(people) {
+  return (people || []).some(p => p.blob && p.source === "remote");
+}
+
+export { addedDevices, canRecordRemote, canReuseSysStream, createSilenceWatch, detectPlatform, loopbackSetupHint, needsSystemAudio, shouldFallbackToDefaultMic, silenceWarning, systemAudioGuide };
