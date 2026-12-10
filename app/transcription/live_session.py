@@ -246,7 +246,7 @@ class LiveSessionManager:
             if seq is not None:
                 session.seq_index[seq] = index
                 session.index_seq[index] = seq
-            hint = _chunk_hint(session)
+            hint = _chunk_hint(session, index, offset_seconds)
 
         chunk_path = session.dir / f"chunk_{index:03d}{suffix}"
         chunk_path.write_bytes(data)
@@ -589,7 +589,7 @@ class LiveSessionManager:
         return transcript
 
 
-def _chunk_hint(session: LiveSession) -> str:
+def _chunk_hint(session: LiveSession, index: int, offset: float | None) -> str:
     """這一段轉錄要帶的提示：跨段講者一致性 ＋ 本次專用詞彙。
 
     兩者是不同面向——前者管講者標籤別重新編號，後者管內文用字別聽錯——所以
@@ -601,20 +601,24 @@ def _chunk_hint(session: LiveSession) -> str:
     它也會要求「即使只有一位講者也要標註」——開場常是主席單人宣讀，第一段
     一旦沒有任何標籤，後續段就沒有可沿用的清單，跨段一致性整條失效。
     """
-    return chunk_hint(session.speakers, _previous_tail(session)) + terms_hint_line(
+    return chunk_hint(session.speakers, _previous_tail(session, index, offset)) + terms_hint_line(
         session.terms, "本次會議專用詞彙"
     )
 
 
-def _previous_tail(session: LiveSession) -> str:
-    """最近一段「已辨識完」的逐字稿結尾。
+def _previous_tail(session: LiveSession, index: int, offset: float | None) -> str:
+    """錄音順序上、本段之前最近一段「已辨識完」的逐字稿結尾。
 
-    parts 可能有還在辨識中的空洞（None），由後往前找第一段有內容的即可——
-    那正是本段開頭重疊到的那一段。
+    照錄音順序而不是到達順序：重送、晚到的段會讓到達順序上的「前一段」其實是
+    之後才錄的。parts 可能有還在辨識中的空洞（None），往前找第一段有內容的。
+    offset（本段錄音的起點）有的話，時間換成從本段 0:00 起算，見 transcript_tail。
     """
-    for text in reversed(session.parts):
-        if text:
-            return transcript_tail(text)
+    order = session.recording_order()
+    for i in reversed(order[: order.index(index)]):
+        if session.parts[i]:
+            return transcript_tail(
+                session.owned_text(i), start=None if offset is None else float(offset)
+            )
     return ""
 
 

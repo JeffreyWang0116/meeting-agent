@@ -22,8 +22,8 @@ def glossary_prompt_line(terms: list[dict]) -> str:
     )
 
 
-def terms_hint_line(terms: list[dict] | None, label: str = "已知詞彙表") -> str:
-    """給轉錄 prompt 用的完整句子（空表回傳空字串）。
+def terms_hint_line(terms: list[dict] | None, label: str = "已知詞彙") -> str:
+    """給轉錄 prompt「本段資訊」的一個條列項目（空表回傳空字串）。
 
     全域詞彙表由 build_prompt 直接帶上，本次專用詞彙則走 transcribe() 的 hint
     參數——兩條路徑講的是同一件事，措辭集中在這裡，才不會改了一邊忘了另一邊。
@@ -35,8 +35,8 @@ def terms_hint_line(terms: list[dict] | None, label: str = "已知詞彙表") ->
     if not line:
         return ""
     return (
-        f"{label}（聽到相近發音時，人名與專有名詞一律採用以下寫法）：{line}。"
-        "詞彙表只影響內文用字，講者標籤仍一律使用代號。"
+        f"- {label}（聽到相近發音時，人名與專有名詞一律用這個寫法；"
+        f"只影響內文用字，講者標籤仍一律使用代號）：{line}\n"
     )
 
 

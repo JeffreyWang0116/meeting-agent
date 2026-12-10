@@ -76,28 +76,51 @@ _MIN_VOICE_SAMPLE_SECONDS = 1.0
 # 而不分段的路徑沒有 chunk_hint 抵銷，模型就整份放棄標註。
 #
 # 口音與選字：實際錯字多半是音聽對了、字選錯——同一個音檔轉兩次，錯的字還不一樣。
-# 例子都取自真實出錯的詞；最後一句擋住「順手潤飾」，那會讓逐字稿不再是原話。
-_TRANSCRIBE_PROMPT = (
-    "這是一段可能有多位講者的會議錄音，請完整逐字轉錄成繁體中文。"
-    "中英夾雜的地方保留原文（英文單字、技術名詞不要翻譯）；"
-    "但英文只用在講者確實說出英文的地方，聽不清楚的中文不要用英文字或拼音代替。"
-    "講者多半是台灣口音：捲舌音（ㄓㄔㄕ）常念成不捲舌（ㄗㄘㄙ），ㄥ和ㄣ常不分，"
-    "請寫出他實際要說的詞，不要照口音寫字（聽起來像「搜緊」「再權」「身分引本」，"
-    "其實是「收緊」「債權」「身分影本」）。"
-    "同音字要依前後文選這個情境下說得通的詞，不要照字面挑最常見的字"
-    "（客服開的是「工單」不是「公單」，月底是「下旬」不是「下巡」，失職是「瀆職」不是「獨職」）。"
-    "只改用字，不要改寫說法：口語、贅詞、說錯重講的地方都照原樣保留。"
-    "務必分辨不同說話者：即使聲音、口音或語速相近，只要是不同人輪流發言，"
-    "就要分開標註，不要把不同人的話併成同一段。"
-    "講者一律用代號「講者A：」「講者B：」「講者C：」依出場順序標註；"
-    "即使你從對話中聽得出某人的姓名或職稱，標籤也一律用代號，不要用名字"
-    "（姓名會在後續步驟另行對應）。"
-    "每一句話（每一行）開頭都必須標註講者，即使整段從頭到尾只有一位講者也不可省略。"
-    "每一句話（每一行）開頭標註它在音檔中出現的時間，格式是方括號的分:秒，"
-    "例如「[1:02] 講者A：我們開始吧」；超過一小時用 [時:分:秒]。"
-    "一行是一句完整的話：同一個人連續說的一句話寫在同一行，不要在句子中間換行或拆成好幾行。"
-    "只輸出逐字稿本身，不要加任何標題或說明。"
-)
+# 例子都取自真實出錯的詞；規則 10 擋住「順手潤飾」，那會讓逐字稿不再是原話。
+#
+# 這些固定規則走 system_instruction；每次不同的詞彙、講者清單、前一段結尾由
+# build_prompt 組成「本段資訊」放在音檔之前（設計見 docs/plans/2026-12-10-
+# pause-aware-segmentation.md 附錄 B）。
+_TRANSCRIBE_PROMPT = """\
+# 角色
+你是會議錄音的逐字轉錄員。你的輸出會直接交給程式解析，格式必須完全符合規定。
+
+# 輸出格式
+每一行是一句話，格式固定為：
+[分:秒] 講者X：這句話的內容
+
+- 時間：這句話在「這段音檔」裡開始的時間，從 0:00 起算；超過一小時寫成 [時:分:秒]。
+- 講者：一律用代號「講者A」「講者B」「講者C」…，依出場順序編號。
+- 只輸出逐字稿本身：不要標題、說明、摘要、markdown 或程式碼圍欄。
+
+範例：
+[0:03] 講者A：那我們開始吧，先看上週的進度。
+[0:09] 講者B：報告寫完了，下禮拜三前會交出去。
+[0:15] 講者A：好，那就這樣。
+
+# 規則一：分辨講者
+1. 不同人輪流發言就分開標註；即使聲音、口音或語速相近，也不要把兩個人的話併在同一行。
+2. 同一個聲音在整段都用同一個代號。
+3. 即使從對話中聽得出某人的姓名或職稱，標籤也一律用代號，不要用名字（姓名會在後續步驟另行對應）。
+4. 每一行開頭都必須有講者代號；整段只有一位講者也不可省略。
+
+# 規則二：斷行
+5. 一行是一句完整的話：同一個人連續說的一句話寫在同一行，不要在句子中間換行或拆成好幾行。
+6. 換人說話就換新的一行。
+
+# 規則三：用字
+7. 轉錄成繁體中文。中英夾雜的地方保留英文原文（英文單字、技術名詞不翻譯）；但只有講者確實說英文時才寫英文，聽不清楚的中文不要用英文字或拼音代替。
+8. 講者多半是台灣口音：捲舌音（ㄓㄔㄕ）常念成不捲舌（ㄗㄘㄙ），ㄥ和ㄣ常不分。請寫出他實際要說的詞，不要照口音寫字。
+   例：聽起來像「搜緊」「再權」「身分引本」，要寫成「收緊」「債權」「身分影本」。
+9. 同音字依前後文選這個情境說得通的詞，不要挑字面上最常見的字。
+   例：客服開的是「工單」不是「公單」；月底是「下旬」不是「下巡」；失職是「瀆職」不是「獨職」。
+10. 只改用字，不要改寫說法：口語、贅詞、說錯重講的地方都照原樣保留。
+
+# 規則四：沒有人說話的地方
+11. 靜音、音樂、環境雜音不要輸出任何內容，也不要在沒有人說話時重複輸出同一句話。
+"""
+# 放在音檔之後的任務句。Google 建議只有單一媒體時把文字指示放在媒體之後
+TASK_LINE = "請依照系統指示，轉錄上面這段音檔。"
 
 
 class GeminiTranscribeError(Exception):
@@ -198,14 +221,16 @@ class GeminiTranscriber:
         self.speaker_labels_needed = not relabeled_later
 
     def build_prompt(self, hint: str | None = None, user: str = DEFAULT_USER) -> str:
+        """「本段資訊」：放在音檔之前、每次不同的背景資料；什麼都沒有就回空字串。
+
+        固定的轉錄規則不在這裡，走 system_instruction（_TRANSCRIBE_PROMPT）。
+        """
         # 詞彙表含人名，措辭要明講它只管內文用字，否則模型會拿它當講者標籤用；
         # 那句話與「本次專用詞彙」共用，集中在 terms_hint_line
-        prompt = _TRANSCRIBE_PROMPT + terms_hint_line(
-            self._glossary(user) if self._glossary else []
-        )
-        if hint:  # 跨段講者一致性提示＋本次專用詞彙（即時聆聽逐段轉錄時帶入）
-            prompt += hint
-        return prompt
+        items = terms_hint_line(self._glossary(user) if self._glossary else [])
+        if hint:  # 跨段講者一致性提示＋本次專用詞彙（分段、即時聆聽時帶入）
+            items += hint
+        return "# 本段資訊" + "\n" + items if items.strip() else ""
 
     # ---- 對外介面 ----
 
@@ -326,7 +351,7 @@ class GeminiTranscriber:
         speakers: list[str] = []
         retries_left = self.max_retry_calls  # 整個檔案共用的重試預算
         chunk_dir = chunks[0].parent
-        previous_tail = ""
+        previous_text = ""  # 前一段自己負責的行（整場時間），給下一段當對照樣本
         # 聲紋接力（approach A）的聲音簿：{代號: 樣本音檔}。voice_relay_max_speakers
         # <=0 時這裡永遠是空的，_grow_voice_book 會立刻跳過，不產生任何額外成本
         voice_book: dict[str, Path] = {}
@@ -377,7 +402,12 @@ class GeminiTranscriber:
                 # 每一段都要帶分段提示（含「即使只有一位講者也要標註」），
                 # 並附上已出現的講者清單與重疊處的對照樣本讓標籤接得起來。
                 # 第一段若沒標講者，後面就沒有清單可沿用，整條一致性會失效
-                this_hint = chunk_hint(speakers, previous_tail)
+                # 對照樣本換成本段的相對時間：模型被要求從本段 0:00 起算，
+                # 給它整場時間的 [4:03] 會讓它接著寫 [4:05]
+                this_hint = chunk_hint(
+                    speakers,
+                    transcript_tail(previous_text, start=audio_start) if index else "",
+                )
                 if hint:  # 呼叫端另外給的提示（即時聆聽跨 session 用）附在後面
                     this_hint += hint
                 # 聲音簿是本段開始前、上一段結束時的狀態——本段引入的新代號要等
@@ -410,7 +440,7 @@ class GeminiTranscriber:
                     # 重疊對照樣本是「你這段開頭就是這些內容」。這段整段沒轉出來，
                     # 下一段的開頭跟這份樣本差了一整段，照舊送出就是叫模型拿對不上
                     # 的文字去配聲音。講者清單不受影響，仍然沿用
-                    previous_tail = ""
+                    previous_text = ""
                     marker = self._gap_marker(own_start, own_end)
                     parts.append(marker)
                     piece.update(text=marker, forced=False)
@@ -439,7 +469,7 @@ class GeminiTranscriber:
                     continue
                 self._check_seam(parts, text, index)
                 collect_speakers(text, speakers)
-                previous_tail = transcript_tail(text)
+                previous_text = text
                 parts.append(text)
                 transcribed += 1
                 if on_progress:
@@ -708,9 +738,15 @@ class GeminiTranscriber:
                     raise GeminiTranscribeError("Gemini 檔案處理失敗，請換一個檔案再試")
                 time.sleep(1)
                 uploaded = client.files.get(name=uploaded.name)
+            from google.genai import types
+
+            context = self.build_prompt(hint, user)
             args = {
                 "model": model or self.model,
-                "contents": [*resolved_refs, self.build_prompt(hint, user), uploaded],
+                "contents": [
+                    *resolved_refs, *([context] if context else []), uploaded, TASK_LINE,
+                ],
+                "config": types.GenerateContentConfig(system_instruction=_TRANSCRIBE_PROMPT),
             }
             if on_partial is None:
                 return client.models.generate_content(**args).text or ""

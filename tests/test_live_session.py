@@ -611,12 +611,13 @@ def test_chunk_hint_carries_the_previous_segments_tail(tmp_path):
 
     附上重疊處的逐字稿當對照樣本，它才對得回既有標籤（與長檔分段同一招）。
     """
-    tr = HintRecordingTranscriber(["[0:01] 講者A：我是主席", "[0:50] 講者B：收到"])
+    tr = HintRecordingTranscriber(["[0:40] 講者A：我是主席", "[0:50] 講者B：收到"])
     mgr = LiveSessionManager(tr, tmp_path)
     sid = mgr.start()
-    mgr.add_chunk(sid, b"a", offset_seconds=0)
-    mgr.add_chunk(sid, b"b", offset_seconds=45)
-    assert "我是主席" in tr.hints[1]
+    mgr.add_chunk(sid, b"a", offset_seconds=0, own_end=47)
+    # 第二段從 37 秒開錄：40 秒那句落在它的前導裡，時間換成本段的 [0:03]
+    mgr.add_chunk(sid, b"b", offset_seconds=37, own_start=47)
+    assert "[0:03] 講者A：我是主席" in tr.hints[1]
 
 
 def test_first_chunk_is_told_to_label_even_a_single_speaker(tmp_path):

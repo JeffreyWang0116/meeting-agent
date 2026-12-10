@@ -275,14 +275,23 @@ def speaker_hint(speakers: list[str]) -> str | None:
         return None
     names = "、".join(speakers)
     return (
-        f"這是同一場錄音的後續片段。先前已出現的講者：{names}。"
-        "請沿用相同標籤指稱同一個人的聲音，只有出現全新的聲音時才用下一個新標籤"
-        "（例如已用到講者B，新的人就用講者C）。"
+        f"- 先前已出現的講者：{names}。請依嗓音沿用同一個代號，只有確定是新的聲音"
+        "才用下一個代號（例如已用到講者B，新的人就用講者C）。\n"
     )
 
 
-def transcript_tail(text: str, max_lines: int = 6) -> str:
-    """取逐字稿結尾的幾行，當作下一段的對照樣本。"""
+def transcript_tail(text: str, max_lines: int = 6, start: float | None = None) -> str:
+    """取逐字稿結尾的幾行，當作下一段的對照樣本。
+
+    start：下一段音檔在整場的起點。有給就只留那之後的行，時間換成從下一段
+    0:00 起算——模型被要求照本段時間寫，給它整場時間它會接著寫下去。
+    """
+    if start is not None:
+        text = own_lines(text, start, None)
+        # 沒有任何時間戳就定不出它在本段的哪裡，寧可不給
+        if not any(TIME_PREFIX_RE.match(ln) for ln in text.split("\n")):
+            return ""
+        text = shift_timestamps(text, -start)
     lines = [ln for ln in text.split("\n") if ln.strip()]
     return "\n".join(lines[-max_lines:])
 
@@ -389,17 +398,18 @@ def chunk_hint(speakers: list[str], previous_tail: str = "") -> str:
     模型才有辦法把聲音對回既有標籤。
     """
     text = (
-        "這是一段較長錄音切出來的片段，前後還有其他片段。"
-        "即使本片段從頭到尾只有一位講者，也務必在每一句開頭標註講者，不可省略。"
+        "- 這是一段長錄音切出來的片段，前後還有其他片段。即使本片段從頭到尾只有"
+        "一位講者，也務必在每一句開頭標註講者，不可省略。\n"
     )
+    text += speaker_hint(speakers) or ""
     if previous_tail:
+        sample = "\n".join("  " + ln for ln in previous_tail.split("\n"))
         text += (
-            "本片段的開頭與前一段重疊，那段重疊的內容在前一段被轉錄成："
-            f"\n{previous_tail}\n"
-            "請比對聲音，把同一個人對應回上面用過的講者標籤，不要重新編號。"
+            "- 本段開頭與前一段重疊。重疊部分在前一段被轉錄成下面這樣（時間已改成"
+            "從本段 0:00 起算），請比對聲音把同一個人對應回同一個代號、不要重新編號，"
+            f"重疊部分也要照樣轉錄：\n{sample}\n"
         )
-    known = speaker_hint(speakers)
-    return text + known if known else text
+    return text
 
 
 def normalize_timestamps(text: str) -> str:
