@@ -389,6 +389,7 @@ def test_split_failure_falls_back_to_whole_file(monkeypatch, tmp_path):
 
     monkeypatch.setattr(media, "ffmpeg_available", lambda: True)
     monkeypatch.setattr(media, "audio_duration", lambda p: 6000)
+    monkeypatch.setattr(media, "find_silences", lambda p: [])
     monkeypatch.setattr(media, "split_audio", boom)
     t = GeminiTranscriber(
         api_key="k", chunk_seconds=240,
