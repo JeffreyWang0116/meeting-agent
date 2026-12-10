@@ -81,6 +81,53 @@ def test_relabel_gives_same_second_lines_at_least_one_second():
     assert text.split("\n")[1].startswith("[0:03] 講者")
 
 
+# ---- 短插話：看誰剛開口 ----
+
+def test_short_interjection_goes_to_speaker_who_just_started_not_the_one_talking_most():
+    # 董事長在委員講話中間插一句「是是是」（84.6~85.3），委員 85.3 接著講。
+    # Gemini 標 [1:25]、下一行 [1:26]：這 1 秒裡委員講了 0.7 秒，看重疊會歸給委員
+    transcript = "[1:10] 講者A：總經理很重要\n[1:25] 講者B：是是是\n[1:26] 講者A：所以要盡快補"
+    segments = [
+        seg("SPEAKER_01", 70, 84.6), seg("SPEAKER_02", 84.6, 85.3), seg("SPEAKER_01", 85.3, 95),
+    ]
+    text, stats = relabel(transcript, segments, duration=100)
+    assert text.split("\n") == [
+        "[1:10] 講者A：總經理很重要", "[1:25] 講者B：是是是", "[1:26] 講者A：所以要盡快補",
+    ]
+    assert stats["onset"] == 1
+
+
+def test_short_line_back_to_main_speaker_after_interjection():
+    # 董事長講到 84.2，委員接「一年八個月」，董事長 84.9 又插一聲：上一行是董事長，
+    # 行首附近換人開口的是委員
+    transcript = "[1:20] 講者A：要報院\n[1:24] 講者B：一年八個月\n[1:25] 講者B：對不對"
+    segments = [
+        seg("SPEAKER_02", 80, 84.2), seg("SPEAKER_01", 84.2, 84.9),
+        seg("SPEAKER_02", 84.9, 85.6), seg("SPEAKER_01", 85.6, 95),
+    ]
+    text, _ = relabel(transcript, segments, duration=100)
+    assert text.split("\n")[1] == "[1:24] 講者B：一年八個月"
+
+
+def test_short_line_without_anyone_else_starting_nearby_keeps_overlap_result():
+    # 委員自己講的短句，附近沒有別人開口：照舊看重疊，不能被改成別人
+    transcript = "[0:00] 講者A：開場\n[0:10] 講者A：對不對\n[0:11] 講者A：接著講"
+    segments = [seg("SPEAKER_00", 0, 20), seg("SPEAKER_01", 25, 30)]
+    text, stats = relabel(transcript, segments, duration=40)
+    assert text.split("\n")[1] == "[0:10] 講者A：對不對"
+    assert stats["onset"] == 0
+
+
+def test_long_line_ignores_onsets_and_uses_overlap():
+    # 長句不套用：行首附近有人開口，但整行大部分是另一位在講
+    transcript = "[0:10] 講者A：一段長發言\n[0:20] 講者A：下一行"
+    segments = [
+        seg("SPEAKER_00", 0, 10), seg("SPEAKER_01", 10, 10.5), seg("SPEAKER_00", 10.5, 25),
+    ]
+    text, _ = relabel(transcript, segments, duration=30)
+    assert text.split("\n")[0] == "[0:10] 講者A：一段長發言"
+
+
 # ---- 最後一行、超出音檔 ----
 
 def test_relabel_last_line_uses_capped_window():
@@ -155,7 +202,7 @@ def test_relabel_without_timestamps_returns_transcript_unchanged():
     transcript = "大家好\n今天開會"
     text, stats = relabel(transcript, [seg("SPEAKER_00", 0, 5)], duration=10)
     assert text == transcript
-    assert stats == {"matched": 0, "tolerance": 0, "unmatched": 0, "dropped": 0}
+    assert stats == {"matched": 0, "onset": 0, "tolerance": 0, "unmatched": 0, "dropped": 0}
 
 
 def test_relabel_without_segments_returns_transcript_unchanged():

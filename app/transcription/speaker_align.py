@@ -18,6 +18,13 @@ LAST_LINE_SECONDS = 15.0
 # 同一秒標了好幾行（快速交鋒「好」「請」）時，區間長度會是 0、完全沒有重疊可算
 MIN_LINE_SECONDS = 1.0
 
+# 到下一行不超過這麼久的算短句（插話「是是是」「我知道」）。時間戳只到秒，短句
+# 的區間裡常常大半是前後那位主講者，比重疊會把插話歸給主講者
+SHORT_LINE_SECONDS = 2.0
+# 短句改看行首前後這麼近有沒有人「換人開口」。PoC 量過 Gemini 換人那行的時間戳
+# 距 pyannote 發言起點中位數 0.3 秒，再加上時間戳只到秒（無條件捨去）
+ONSET_WINDOW_SECONDS = 1.0
+
 
 def code_map(segments: list[dict]) -> dict[str, str]:
     """pyannote 講者 → 講者A、B、C…，依首次開口時間排序。
@@ -41,17 +48,20 @@ def relabel(
     duration: float | None,
     tolerance: float = 3.0,
 ) -> tuple[str, dict[str, int]]:
-    """回傳 (重標後逐字稿, 統計)。統計鍵：matched / tolerance / unmatched / dropped。
+    """回傳 (重標後逐字稿, 統計)。統計鍵：matched / onset / tolerance / unmatched / dropped。
 
     - 每行歸給與「本行區間」重疊秒數最多的講者：時間戳只精確到秒，行首那一瞬間
       常常還是上一位的尾音，只看起點會系統性地歸錯人
+    - 例外是短句（見 SHORT_LINE_SECONDS）：行首附近有「別人換人開口」就歸給他。
+      插話常是「插話的人開口、主講者又接回來」兩個開口點擠在一秒內，所以只認
+      和上一行不同的人，主講者接回來的那個開口點留給下一行
     - 時間戳超出音檔長度的行整行丟掉（連同續行）：PoC 裡這種行全是 lite 模型
       在休會靜音段重複吐出的幻覺。duration 未知時不丟——無從判斷
     - 落在靜音、tolerance 秒內也沒人開口的行，只拿掉講者標籤、保留文字：
       內容可能是真的，只是歸屬不明，寧可不標也不要標錯
     - 沒時間戳的續行原樣保留；整份沒時間戳或沒有任何語音段就整份原樣回傳
     """
-    stats = {"matched": 0, "tolerance": 0, "unmatched": 0, "dropped": 0}
+    stats = {"matched": 0, "onset": 0, "tolerance": 0, "unmatched": 0, "dropped": 0}
     lines = transcript.split("\n")
     stamps: dict[int, float] = {}
     for index, line in enumerate(lines):
@@ -68,8 +78,10 @@ def relabel(
     kept = [i for i in stamps if i not in dropped]
     next_stamp = {i: stamps[j] for i, j in zip(kept, kept[1:])}
     codes = code_map(segments)
+    onsets = _change_onsets(segments)
 
     out: list[str] = []
+    previous: str | None = None  # 上一行歸給的 pyannote 講者
     skipping = False  # 被丟掉那行後面的續行一起丟
     for index, line in enumerate(lines):
         if index in dropped:
@@ -88,12 +100,41 @@ def relabel(
             end = start + LAST_LINE_SECONDS
             if duration is not None:
                 end = min(end, duration)
-        end = max(end, start + MIN_LINE_SECONDS)
-
-        speaker, how = _speaker_for(start, end, segments, tolerance)
+        speaker = None
+        if index in next_stamp and end - start <= SHORT_LINE_SECONDS:
+            speaker = _interjector(start, onsets, previous)
+        if speaker:
+            how = "onset"
+        else:
+            end = max(end, start + MIN_LINE_SECONDS)
+            speaker, how = _speaker_for(start, end, segments, tolerance)
         stats[how] += 1
+        if speaker:
+            previous = speaker
         out.append(_with_label(line, codes[speaker] if speaker else None))
     return "\n".join(out), stats
+
+
+def _change_onsets(segments: list[dict]) -> list[tuple[float, str]]:
+    """(開口時間, 講者)：只收換人的那一刻，同一人停頓後接著講不算。"""
+    onsets: list[tuple[float, str]] = []
+    last = None
+    for segment in sorted(segments, key=lambda s: s["start"]):
+        if segment["speaker"] != last:
+            onsets.append((segment["start"], segment["speaker"]))
+            last = segment["speaker"]
+    return onsets
+
+
+def _interjector(
+    start: float, onsets: list[tuple[float, str]], previous: str | None
+) -> str | None:
+    """行首前後 ONSET_WINDOW_SECONDS 內換人開口、且不是上一行那位的講者，取最近的。"""
+    nearby = [
+        (abs(at - start), speaker) for at, speaker in onsets
+        if abs(at - start) <= ONSET_WINDOW_SECONDS and speaker != previous
+    ]
+    return min(nearby)[1] if nearby else None
 
 
 def _speaker_for(
