@@ -339,6 +339,15 @@
   /* 錄到的樣本幾乎沒有聲音：紅字明講，否則使用者要等整場開完、分析不出名字才發現 */
   .enroll-row.silent .enroll-state { color: var(--danger, #d9534f); }
   .enroll-row .enroll-file { display: none; }
+  /* 手機：一列塞不下姓名＋三四顆按鈕，不換行的話姓名欄被擠成一個小方塊、按鈕超出卡片。
+     改成第一行序號＋姓名，按鈕與狀態換到下一行 */
+  @media (max-width: 640px) {
+    .enroll-row { flex-wrap: wrap; row-gap: 8px; }
+    .enroll-row input[type="text"] { flex: 1 1 calc(100% - 3.5em); }
+    .enroll-row .enroll-state { margin-left: auto; }
+    .enroll-meter-row { flex-wrap: wrap; }
+    .enroll-meter-row .enroll-state { flex: 1 1 100%; min-width: 0; text-align: left; }
+  }
 
   /* 音量表：錄之前就看得到「這支麥克風現在收到多大聲」，不必錄完再驗屍 */
   .enroll-meter-row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
