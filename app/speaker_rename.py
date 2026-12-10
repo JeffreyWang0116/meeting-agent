@@ -87,6 +87,11 @@ def rename_meeting_fields(record: dict, old: str, new: str) -> dict:
                 {**item, **{n: rename_in_text(item.get(n), old, new) for n in names if n in item}}
                 for item in record[key] or []
             ]
+    if record.get("speaker_overlaps"):
+        fields["speaker_overlaps"] = [
+            {**mark, "with": rename_in_list(mark.get("with"), old, new)}
+            for mark in record["speaker_overlaps"]
+        ]
     if "sections" in record:
         fields["sections"] = [
             {**sec, "items": [rename_in_text(x, old, new) for x in sec.get("items") or []]}

@@ -633,8 +633,9 @@ def test_first_chunk_is_told_to_label_even_a_single_speaker(tmp_path):
 # ---- pyannote 講者分離：結束時整場重標 ----
 
 class FakeLiveDiarizer:
-    def __init__(self, text="[0:00] 講者B：pyannote 重標", prior=None, error=None):
+    def __init__(self, text="[0:00] 講者B：pyannote 重標", prior=None, error=None, overlaps=None):
         self.calls = []
+        self.overlaps = overlaps or []
         self.text = text
         self.prior = prior if prior is not None else {}
         self.error = error
@@ -643,7 +644,7 @@ class FakeLiveDiarizer:
         self.calls.append((transcript, pieces, enrollments))
         if self.error:
             raise self.error
-        return self.text, dict(self.prior)
+        return self.text, dict(self.prior), list(self.overlaps)
 
 
 def _diarized_mgr(tmp_path, texts, diarizer, matcher=None):
@@ -676,6 +677,26 @@ def test_diarize_session_passes_chunks_with_overlap_and_session_start(tmp_path):
         {"path": tmp_path / sid / "chunk_001.webm", "skip": 3.0, "start": 48.0},
     ]
     assert enrollments == []
+
+
+def test_speaker_overlaps_are_kept_after_diarizing(tmp_path):
+    marks = [{"time": "0:00", "with": ["講者A"]}]
+    mgr = _diarized_mgr(tmp_path, ["[0:01] 講者A：一"], FakeLiveDiarizer(overlaps=marks))
+    sid = mgr.start()
+    mgr.add_chunk(sid, b"a", offset_seconds=0)
+    assert mgr.speaker_overlaps(sid) == []  # 還沒重標
+    mgr.diarize_session(sid)
+    mgr.finish(sid)
+    # finish 刪掉音檔之後「重試分析」還要拿得到
+    assert mgr.speaker_overlaps(sid) == marks
+
+
+def test_speaker_overlaps_empty_when_diarizing_fails(tmp_path):
+    mgr = _diarized_mgr(tmp_path, ["[0:01] 講者A：一"], FakeLiveDiarizer(error=RuntimeError("x")))
+    sid = mgr.start()
+    mgr.add_chunk(sid, b"a", offset_seconds=0)
+    mgr.diarize_session(sid)
+    assert mgr.speaker_overlaps(sid) == []
 
 
 def test_diarize_session_passes_enrollments(tmp_path):

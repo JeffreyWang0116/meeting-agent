@@ -55,6 +55,7 @@ class Orchestrator:
         speaker_prior: dict[str, str] | None = None,
         attendees: list[str] | None = None,
         transcribe_models: list[str] | None = None,
+        speaker_overlaps: list[dict] | None = None,
     ) -> dict:
         text = normalize_text(raw_text)
         corrections: list[dict] = []
@@ -67,6 +68,12 @@ class Orchestrator:
             text, speaker_names = apply_speaker_names(
                 text, {k: v for k, v in speaker_prior.items() if is_safe_name(v)}
             )
+        # 標記裡的代號跟逐字稿換同一批姓名：姓名整批被拒時 speaker_names 是空的，兩邊都維持代號
+        names = {s["label"]: s["name"] for s in speaker_names}
+        overlaps = [
+            {**mark, "with": [names.get(code, code) for code in mark.get("with", [])]}
+            for mark in speaker_overlaps or []
+        ]
         analysis = self.decision.analyze(
             text, meeting_date=meeting_date, kind=kind, features=features,
             extra_terms=terms, user=user,
@@ -76,6 +83,8 @@ class Orchestrator:
         )
         # 貼上的逐字稿沒有轉錄模型；不帶這個參數，呼叫形狀與之前一樣
         extra = {"transcribe_models": transcribe_models} if transcribe_models else {}
+        if overlaps:
+            extra["speaker_overlaps"] = overlaps
         meeting_id = self.store.save_meeting(
             analysis, transcript=text, kind=kind, terms=terms, user=user, **extra
         )
@@ -90,4 +99,5 @@ class Orchestrator:
             "corrections": corrections,
             # 實際套用的預錄姓名（代號 → 姓名），供前端顯示「誰是誰」
             "speaker_names": speaker_names,
+            "speaker_overlaps": overlaps,
         }

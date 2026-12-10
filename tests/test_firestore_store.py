@@ -380,3 +380,11 @@ def test_save_meeting_keeps_transcribe_models():
     store = make_store()
     meeting_id = store.save_meeting(make_analysis(), transcribe_models=["gemini-3.6-flash"])
     assert store.get_meeting(meeting_id)["transcribe_models"] == ["gemini-3.6-flash"]
+
+
+def test_save_meeting_keeps_speaker_overlaps():
+    store = make_store()
+    marks = [{"time": "0:05", "with": ["講者B"]}]
+    meeting_id = store.save_meeting(make_analysis(), speaker_overlaps=marks)
+    assert store.get_meeting(meeting_id)["speaker_overlaps"] == marks
+    assert store.get_meeting(store.save_meeting(make_analysis()))["speaker_overlaps"] == []

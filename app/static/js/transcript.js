@@ -1,6 +1,6 @@
 import { $, esc } from "./core.js";
 import { LABEL_RE } from "./speakers.js";
-import { parseChatMessages } from "./bubbles.js";
+import { overlapOthers, parseChatMessages } from "./bubbles.js";
 
 /* ==================================================================
    3. 逐字稿：連續文件式渲染（時間欄＋講者＋內文）與時間/引用句跳轉
@@ -20,7 +20,8 @@ function timeLabelToSeconds(label) {
 
 // speakerMap：跨段落維持同講者同色（即時聆聽逐段附加時傳入同一個 map）
 // translation：對應的譯文（可選）。行數對得上就逐句雙語對照，對不上就整段附在最後。
-function chatHtml(text, speakerMap, translation, knownNames = []) {
+// overlaps：多人同時發言標記 [{time, with}]，有標到的句子在內文前加提醒
+function chatHtml(text, speakerMap, translation, knownNames = [], overlaps = []) {
   const map = speakerMap || {};
   const colorOf = s => {
     if (!(s in map)) map[s] = Object.keys(map).length;
@@ -47,11 +48,15 @@ function chatHtml(text, speakerMap, translation, knownNames = []) {
     // 轉錄缺漏的那幾段（後端寫成「——（… 這段轉錄失敗，未取得內容）——」）
     // 原本和正常內容長得一樣，看不出這裡本來有話沒聽到
     const gap = m.text.includes("這段轉錄失敗") ? " gap" : "";
+    const others = overlapOthers(overlaps, m.time, m.speaker);
     html += `<div class="chat-line${gap} ${m.speaker ? `sp-${colorOf(m.speaker)}` : ""}" data-i="${i}"${
         m.time ? ` data-t="${timeLabelToSeconds(m.time)}"` : ""}>` +
       `<span class="line-time">${m.time ? esc(m.time) : ""}</span>` +
       // 併進同一個泡泡的幾行各自佔一行：接成一長串會變成讀不動的一大塊
       `<span class="line-body">${showName ? `<b class="line-speaker">${esc(m.speaker)}</b>` : ""}` +
+      (others.length
+        ? `<span class="line-overlap" title="這段有其他人同時說話，講者與文字可能不準">⚠ 與${esc(others.join("、"))}同時</span>`
+        : "") +
       `${(m.parts || [m.text]).map(esc).join("<br>")}` +
       (transTexts ? `<div class="line-trans">${esc(transTexts[i])}</div>` : "") +
       `</span></div>`;
@@ -62,8 +67,8 @@ function chatHtml(text, speakerMap, translation, knownNames = []) {
   return html;
 }
 
-function renderChat(container, text, knownNames = []) {
-  container.innerHTML = chatHtml(text, {}, null, knownNames);
+function renderChat(container, text, knownNames = [], overlaps = []) {
+  container.innerHTML = chatHtml(text, {}, null, knownNames, overlaps);
 }
 
 // ---- 逐字稿跳轉：依時間節點（優先）或引用句找到對應行，標亮並捲到可視範圍 ----

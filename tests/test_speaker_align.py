@@ -275,3 +275,85 @@ def test_split_by_starts_lines_before_first_start_go_to_first_chunk():
     assert split_by_starts("開頭沒時間\n[0:05] 講者A：一", [3.0, 48.0]) == [
         "開頭沒時間\n[0:05] 講者A：一", "",
     ]
+
+
+# ---- 多人同時發言標記 ----
+# pyannote 的 diarization（非 exclusive）允許同一時間有好幾個人。逐字稿一行只能掛
+# 一位講者，所以重疊另外記成 {time, with}，不動逐字稿文字。
+
+from app.transcription.speaker_align import overlap_marks  # noqa: E402
+
+CODES = {"SPEAKER_00": "講者A", "SPEAKER_01": "講者B", "SPEAKER_02": "講者C"}
+
+
+def test_no_overlap_gives_no_marks():
+    text = "[0:00] 講者A：大家好\n[0:05] 講者B：你好"
+    segments = [seg("SPEAKER_00", 0, 4.8), seg("SPEAKER_01", 5, 9)]
+    assert overlap_marks(text, segments, CODES, 10.0) == []
+
+
+def test_turn_change_inside_a_line_is_not_an_overlap():
+    # 行的區間只精確到秒，區間內換人很常見；沒有同時講就不算
+    text = "[0:00] 講者A：大家好\n[0:10] 講者B：你好"
+    segments = [seg("SPEAKER_00", 0, 6), seg("SPEAKER_01", 6.2, 12)]
+    assert overlap_marks(text, segments, CODES, 12.0) == []
+
+
+def test_simultaneous_speech_marks_the_line_with_the_other_speaker():
+    text = "[0:00] 講者A：這個案子我覺得\n[0:10] 講者A：所以結論是"
+    segments = [seg("SPEAKER_00", 0, 15), seg("SPEAKER_01", 3, 4)]
+    assert overlap_marks(text, segments, CODES, 15.0) == [{"time": "0:00", "with": ["講者B"]}]
+
+
+def test_three_people_at_once_lists_both_others_in_code_order():
+    text = "[0:00] 講者B：等一下"
+    segments = [seg("SPEAKER_01", 0, 5), seg("SPEAKER_02", 1, 3), seg("SPEAKER_00", 2, 4)]
+    assert overlap_marks(text, segments, CODES, 5.0) == [
+        {"time": "0:00", "with": ["講者A", "講者C"]}
+    ]
+
+
+def test_overlap_between_two_others_still_marks_the_line():
+    # 本行講者 A，但這段時間 B 和 C 同時在講：一樣提醒
+    text = "[0:00] 講者A：嗯"
+    segments = [seg("SPEAKER_01", 0, 3), seg("SPEAKER_02", 1, 3)]
+    assert overlap_marks(text, segments, CODES, 3.0) == [
+        {"time": "0:00", "with": ["講者B", "講者C"]}
+    ]
+
+
+def test_last_line_uses_fixed_length_window():
+    text = "[0:00] 講者A：開始\n[0:10] 講者A：最後一句"
+    segments = [seg("SPEAKER_00", 0, 60), seg("SPEAKER_01", 50, 55)]
+    # 最後一行只看 LAST_LINE_SECONDS（15 秒）內：50 秒那段重疊不算它的
+    assert overlap_marks(text, segments, CODES, 60.0) == []
+
+
+def test_lines_sharing_a_second_share_one_mark():
+    text = "[0:03] 講者A：好\n[0:03] 講者B：請\n[0:08] 講者A：那就這樣"
+    segments = [seg("SPEAKER_00", 2, 3.6), seg("SPEAKER_01", 3.2, 4), seg("SPEAKER_00", 8, 9)]
+    assert overlap_marks(text, segments, CODES, 10.0) == [
+        {"time": "0:03", "with": ["講者A", "講者B"]}
+    ]
+
+
+def test_speaker_only_heard_during_overlap_gets_next_code():
+    # exclusive 版本裡從沒輪到他，code_map 沒有他的代號
+    text = "[0:00] 講者A：報告一下"
+    segments = [seg("SPEAKER_00", 0, 5), seg("SPEAKER_07", 1, 2)]
+    assert overlap_marks(text, segments, {"SPEAKER_00": "講者A"}, 5.0) == [
+        {"time": "0:00", "with": ["講者B"]}
+    ]
+
+
+def test_unlabeled_line_lists_everyone_in_the_overlap():
+    text = "[0:00] 聽不清楚的一句"
+    segments = [seg("SPEAKER_00", 0, 3), seg("SPEAKER_01", 1, 3)]
+    assert overlap_marks(text, segments, CODES, 3.0) == [
+        {"time": "0:00", "with": ["講者A", "講者B"]}
+    ]
+
+
+def test_no_timestamps_or_no_segments_gives_no_marks():
+    assert overlap_marks("講者A：沒有時間", [seg("SPEAKER_00", 0, 3), seg("SPEAKER_01", 1, 3)], CODES, 3.0) == []
+    assert overlap_marks("[0:00] 講者A：有時間", [], CODES, 3.0) == []

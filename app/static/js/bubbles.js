@@ -47,4 +47,12 @@ function parseChatMessages(text, knownNames = []) {
   return bubbles;
 }
 
-export { parseChatMessages };
+// 多人同時發言標記（後端 speaker_align.overlap_marks）：以行首時間為鍵。同一秒的
+// 幾行共用一筆，所以扣掉泡泡自己的講者
+function overlapOthers(overlaps, time, speaker) {
+  if (!time) return [];
+  const mark = (overlaps || []).find(o => o.time === time);
+  return mark ? (mark.with || []).filter(name => name !== speaker) : [];
+}
+
+export { overlapOthers, parseChatMessages };

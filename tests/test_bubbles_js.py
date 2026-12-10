@@ -118,3 +118,19 @@ def test_a_bubble_from_a_single_line_has_one_part():
     msgs = call("parseChatMessages", "[0:01] 講者A：大家好", [])
 
     assert msgs[0]["parts"] == ["大家好"]
+
+
+# ---- 多人同時發言標記：依泡泡的時間查表，扣掉泡泡自己的講者 ----
+
+OVERLAPS = [{"time": "0:03", "with": ["講者A", "講者B"]}, {"time": "0:09", "with": ["講者C"]}]
+
+
+def test_overlap_others_excludes_the_bubbles_own_speaker():
+    assert call("overlapOthers", OVERLAPS, "0:03", "講者A") == ["講者B"]
+    assert call("overlapOthers", OVERLAPS, "0:09", "講者A") == ["講者C"]
+
+
+def test_overlap_others_is_empty_without_a_matching_mark():
+    assert call("overlapOthers", OVERLAPS, "0:05", "講者A") == []
+    assert call("overlapOthers", OVERLAPS, None, "講者A") == []
+    assert call("overlapOthers", None, "0:03", "講者A") == []

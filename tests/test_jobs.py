@@ -281,8 +281,9 @@ class PendingFuture:
 
 
 class FakeDiarizer:
-    def __init__(self, relabelled="[0:00] 講者B：重標後的逐字稿", error=None):
+    def __init__(self, relabelled="[0:00] 講者B：重標後的逐字稿", error=None, overlaps=None):
         self.started = []
+        self.overlaps = overlaps or []
         self.applied = []
         self.relabelled = relabelled
         self.error = error
@@ -300,7 +301,7 @@ class FakeDiarizer:
         self.applied.append(transcript)
         if self.error:
             raise self.error
-        return self.relabelled
+        return self.relabelled, self.overlaps
 
 
 def test_diarizer_relabels_transcript_before_analysis(tmp_path):
@@ -351,6 +352,27 @@ def test_unexpected_diarizer_crash_keeps_gemini_transcript(tmp_path):
     mgr.wait(job_id, timeout=5)
     assert mgr.get(job_id)["status"] == "done"
     assert orch.received[0][0] == "[0:00] 講者A：原本"
+
+
+def test_overlap_marks_go_to_analysis_with_the_transcript(tmp_path):
+    audio = tmp_path / "meeting.wav"
+    audio.write_bytes(b"x")
+    orch = FakeOrchestrator()
+    marks = [{"time": "0:00", "with": ["講者A"]}]
+    mgr = MediaJobManager(
+        FakeTranscriber("[0:00] 講者A：原本"), orch, tmp_path, diarizer=FakeDiarizer(overlaps=marks),
+    )
+    mgr.wait(mgr.submit(audio), timeout=5)
+    assert orch.extra["speaker_overlaps"] == marks
+
+
+def test_no_overlap_marks_keeps_the_old_call_shape(tmp_path):
+    audio = tmp_path / "meeting.wav"
+    audio.write_bytes(b"x")
+    orch = FakeOrchestrator()
+    mgr = MediaJobManager(FakeTranscriber("[0:00] 講者A：原本"), orch, tmp_path, diarizer=FakeDiarizer())
+    mgr.wait(mgr.submit(audio), timeout=5)
+    assert "speaker_overlaps" not in orch.extra
 
 
 def test_diarizer_does_not_relabel_when_transcription_is_empty(tmp_path):

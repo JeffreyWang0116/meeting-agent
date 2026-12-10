@@ -87,3 +87,32 @@ def test_report_says_which_model_transcribed_it():
 
 def test_report_omits_model_line_when_unknown():
     assert "轉錄模型" not in meeting_report_md(make_record(), tasks=[])
+
+
+def test_report_marks_lines_where_several_people_spoke_at_once():
+    record = make_record()
+    record["transcript"] = "[0:03] 講者A：好\n[0:03] 講者B：請\n[0:08] 講者A：那就這樣\n續行沒有時間"
+    record["speaker_overlaps"] = [{"time": "0:03", "with": ["講者A", "講者B"]}]
+    md = meeting_report_md(record, tasks=[])
+    # 同一秒的幾行共用一筆標記，各自扣掉自己
+    assert "[0:03] 講者A：好（與講者B同時發言）" in md
+    assert "[0:03] 講者B：請（與講者A同時發言）" in md
+    assert "[0:08] 講者A：那就這樣\n" in md
+    assert "續行沒有時間\n" in md
+
+
+def test_report_without_overlap_marks_is_unchanged():
+    record = make_record()
+    record["transcript"] = "[0:08] 講者A：開始吧"
+    record["speaker_overlaps"] = []
+    assert meeting_report_md(record, tasks=[]).rstrip().endswith("[0:08] 講者A：開始吧")
+
+
+def test_report_excludes_a_renamed_speaker_from_their_own_line():
+    # 改名後講者欄是真名，不是「講者X」代號
+    record = make_record()
+    record["transcript"] = "[0:09] 講者A：好\n[0:09] 王小明：不過還有一個問題"
+    record["speaker_overlaps"] = [{"time": "0:09", "with": ["講者A", "王小明"]}]
+    md = meeting_report_md(record, tasks=[])
+    assert "[0:09] 講者A：好（與王小明同時發言）" in md
+    assert "[0:09] 王小明：不過還有一個問題（與講者A同時發言）" in md

@@ -116,3 +116,28 @@ def test_owner_is_only_replaced_on_exact_match():
     """負責人是一個名字，不是自由文字：「講者AB」不是「講者A」。"""
     task = {"id": "t1", "task": "x", "owner": "講者AB"}
     assert rename_task_fields(task, "講者A", "翁曉玲") == {}
+
+
+def test_meeting_fields_rename_speakers_in_overlap_marks():
+    record = meeting_record()
+    record["speaker_overlaps"] = [
+        {"time": "0:01", "with": ["講者B"]},
+        {"time": "0:05", "with": ["講者A", "講者AB"]},
+    ]
+    f = rename_meeting_fields(record, "講者A", "翁曉玲")
+    assert f["speaker_overlaps"] == [
+        {"time": "0:01", "with": ["講者B"]},
+        {"time": "0:05", "with": ["翁曉玲", "講者AB"]},
+    ]
+
+
+def test_meeting_fields_merge_duplicate_names_in_overlap_marks():
+    # 兩個代號其實是同一人：改名後同一筆標記裡不要出現兩次
+    record = meeting_record()
+    record["speaker_overlaps"] = [{"time": "0:01", "with": ["講者A", "講者B"]}]
+    f = rename_meeting_fields(record, "講者A", "講者B")
+    assert f["speaker_overlaps"] == [{"time": "0:01", "with": ["講者B"]}]
+
+
+def test_meeting_fields_without_overlap_marks_leave_them_out():
+    assert "speaker_overlaps" not in rename_meeting_fields(meeting_record(), "講者A", "翁曉玲")

@@ -9,7 +9,7 @@ PoC（77 分鐘黨團協商）實測：Gemini 在「換人講話」那行的時�
 """
 from __future__ import annotations
 
-from app.transcription.segments import SPEAKER_RE, TIME_PREFIX_RE, parse_time_label
+from app.transcription.segments import SPEAKER_RE, TIME_PREFIX_RE, parse_time_label, speaker_of
 
 # 一行的時間區間是「本行時間戳 → 下一個時間戳」。最後一行沒有下一個，給固定長度：
 # 取到音檔結尾的話，結尾若是另一位長篇發言，那一行就會被整段算給他
@@ -26,14 +26,17 @@ SHORT_LINE_SECONDS = 2.0
 ONSET_WINDOW_SECONDS = 1.0
 
 
-def code_map(segments: list[dict]) -> dict[str, str]:
+def code_map(segments: list[dict], codes: dict[str, str] | None = None) -> dict[str, str]:
     """pyannote 講者 → 講者A、B、C…，依首次開口時間排序。
 
     pyannote 的 SPEAKER_03 不代表第四個出場，照編號給代號會讓主席變成「講者D」。
     超過 26 位改用數字（「講者27」）：SPEAKER_RE 的代號只認單一字母或 1~2 位數，
     「講者AA」會被當成沒有標籤。
+
+    codes：已有的對照表，新出現的講者接在後面編號（重疊版本裡可能多出只在別人
+    講話時出聲、exclusive 版本從沒輪到的人）。
     """
-    codes: dict[str, str] = {}
+    codes = dict(codes or {})
     for segment in sorted(segments, key=lambda s: s["start"]):
         speaker = segment["speaker"]
         if speaker not in codes:
@@ -113,6 +116,67 @@ def relabel(
             previous = speaker
         out.append(_with_label(line, codes[speaker] if speaker else None))
     return "\n".join(out), stats
+
+
+def overlap_marks(
+    transcript: str,
+    segments: list[dict],
+    codes: dict[str, str],
+    duration: float | None,
+) -> list[dict]:
+    """標出「這一行的時段裡有兩人以上同時說話」：[{"time": 行首時間標記, "with": [代號…]}]。
+
+    segments 要用 pyannote 的 diarization（允許重疊），不是 exclusiveDiarization。
+    行的區間與 relabel 同一套定義。只算真的同時說話：區間裡換人很常見（時間戳
+    只到秒），不重疊就不標。with 扣掉本行講者；同一秒的幾行共用一筆，取聯集，
+    顯示時再扣掉各自的講者。
+    """
+    regions = _overlap_regions(segments)
+    stamps: list[tuple[int, str, str | None]] = []
+    for line in transcript.split("\n"):
+        matched = TIME_PREFIX_RE.match(line)
+        if matched:
+            stamps.append((parse_time_label(matched.group(1)), matched.group(1), speaker_of(line)))
+    if not regions or not stamps:
+        return []
+    codes = code_map(segments, codes)
+    order = list(codes.values())
+
+    marks: dict[str, set[str]] = {}
+    for position, (start, label, own) in enumerate(stamps):
+        if position + 1 < len(stamps):
+            end = stamps[position + 1][0]
+        else:
+            end = start + LAST_LINE_SECONDS
+            if duration is not None:
+                end = min(end, duration)
+        end = max(end, start + MIN_LINE_SECONDS)
+        others = {
+            codes[speaker]
+            for begin, finish, speakers in regions
+            if min(end, finish) > max(start, begin)
+            for speaker in speakers
+        } - {own}
+        if others:
+            marks.setdefault(label, set()).update(others)
+    return [
+        {"time": label, "with": sorted(names, key=order.index)}
+        for label, names in marks.items()
+    ]
+
+
+def _overlap_regions(segments: list[dict]) -> list[tuple[float, float, set[str]]]:
+    """兩位不同講者同時說話的時段：(起, 迄, {兩人})。"""
+    regions: list[tuple[float, float, set[str]]] = []
+    active: list[dict] = []
+    for segment in sorted(segments, key=lambda s: s["start"]):
+        active = [a for a in active if a["end"] > segment["start"]]
+        for other in active:
+            if other["speaker"] != segment["speaker"]:
+                end = min(other["end"], segment["end"])
+                regions.append((segment["start"], end, {other["speaker"], segment["speaker"]}))
+        active.append(segment)
+    return regions
 
 
 def _change_onsets(segments: list[dict]) -> list[tuple[float, str]]:

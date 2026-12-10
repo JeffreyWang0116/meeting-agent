@@ -67,7 +67,7 @@ function renderSpeakers() {
   const m = currentResult.analysis.meeting;
   // 出席者＋預錄比對出的姓名：只講一句話的人也要掛得上名字
   const knownNames = [...(m.attendees || []), ...(currentResult.speaker_names || []).map(s => s.name)];
-  renderChat($("rTranscript"), currentTranscript, knownNames);
+  renderChat($("rTranscript"), currentTranscript, knownNames, currentResult.speaker_overlaps || []);
   const speakers = currentResult.meeting_id ? detectSpeakers(currentTranscript, knownNames) : [];
   $("rSpeakers").hidden = !speakers.length;
   $("rSpeakerChips").innerHTML = speakers.map(s =>
@@ -291,6 +291,7 @@ $("rSpeakerChips").addEventListener("click", async e => {
     if (email_draft) $("rDraft").textContent = email_draft;
     currentTranscript = (meeting.transcript || "").trim();
     currentResult.transcript = meeting.transcript;
+    currentResult.speaker_overlaps = meeting.speaker_overlaps || [];
     a.meeting.attendees = meeting.meeting.attendees || [];
     if (a.meeting.summary) {
       a.meeting.summary = meeting.meeting.summary;

@@ -189,16 +189,18 @@ class MediaJobManager:
             self._jobs.pop(jid, None)
             self._threads.pop(jid, None)
 
-    def _relabel(self, job_id: str, diarization, transcript: str) -> str:
-        """用 pyannote 的分群結果重標講者。Diarizer 自己會吞掉 API 失敗；這裡再
-        包一層，是防它本身的 bug——講者辨識出錯不能賠上整份已經轉好的逐字稿。"""
+    def _relabel(self, job_id: str, diarization, transcript: str) -> tuple[str, list[dict]]:
+        """用 pyannote 的分群結果重標講者，回傳 (逐字稿, 多人同時發言標記)。
+
+        Diarizer 自己會吞掉 API 失敗；這裡再包一層，是防它本身的 bug——講者辨識
+        出錯不能賠上整份已經轉好的逐字稿。"""
         if diarization is not None and not diarization.done():
             self._update(job_id, status="diarizing", progress=1.0, transcript=transcript)
         try:
             return self._diarizer.apply(diarization, transcript)
         except Exception:
             logger.exception("講者重標失敗，沿用轉錄模型的代號：%s", job_id)
-            return transcript
+            return transcript, []
 
     def _run(
         self,
@@ -248,8 +250,9 @@ class MediaJobManager:
                     error="轉錄不到任何語音：請確認檔案的聲音軌有實際的說話內容（此檔可能是靜音或純音樂）",
                 )
                 return
+            overlaps: list[dict] = []
             if self._diarizer:
-                transcript = self._relabel(job_id, diarization, transcript)
+                transcript, overlaps = self._relabel(job_id, diarization, transcript)
             self._update(job_id, transcript=transcript, progress=1.0, status="analyzing")
 
             # 同一個音檔轉兩次錯字可能差很多，要查得出當時是哪個模型（過載會換備用）
@@ -265,6 +268,7 @@ class MediaJobManager:
                 # 背景執行緒沒有請求上下文，使用者在 submit 當下就捕捉好
                 user=user,
                 **({"transcribe_models": models} if models else {}),
+                **({"speaker_overlaps": overlaps} if overlaps else {}),
             )
             # 校正過的話逐字稿會變，job 要換成校正後的版本（前端顯示的就是這份）
             self._update(

@@ -131,6 +131,7 @@ class FirestoreStore(TaskStore):
         agenda: list[str] | None = None,
         series: str | None = None,
         transcribe_models: list[str] | None = None,
+        speaker_overlaps: list[dict] | None = None,
     ) -> str:
         meeting_id = uuid.uuid4().hex[:12]
         dumped = analysis.model_dump(mode="json")
@@ -155,6 +156,8 @@ class FirestoreStore(TaskStore):
                 "off_agenda": dumped.get("off_agenda", []),
                 "series": series,
                 "transcribe_models": transcribe_models or [],
+                # 多人同時發言標記（見 app/transcription/speaker_align.overlap_marks）
+                "speaker_overlaps": speaker_overlaps or [],
             })
             for todo in dumped["todos"]:
                 task_id = uuid.uuid4().hex[:12]

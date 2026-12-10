@@ -16,6 +16,7 @@ from app.transcription import media
 from app.transcription.pyannote_client import PyannoteClient
 from app.transcription.speaker_align import (
     code_map,
+    overlap_marks,
     relabel,
     speaker_prior_from_identify,
     to_session_time,
@@ -59,22 +60,23 @@ class Diarizer:
         """背景開始分群，回傳 Future（結果是 (segments, 音檔長度)）。"""
         return self._submit(lambda: self._run(Path(audio_path)))
 
-    def apply(self, future: Future | None, transcript: str) -> str:
+    def apply(self, future: Future | None, transcript: str) -> tuple[str, list[dict]]:
+        """回傳 (重標後逐字稿, 多人同時發言標記)。"""
         try:
-            segments, duration = future.result()
+            segments, duration, overlapped = future.result()
         except Exception as exc:
             logger.warning("講者分離失敗，沿用 Gemini 標註的代號：%s", exc)
-            return transcript
+            return transcript, []
         if not segments:
-            return transcript
+            return transcript, []
         text, stats = relabel(transcript, segments, duration)
         logger.info("講者分離對齊：%s", stats)
-        return text
+        return text, _safe_overlap_marks(text, overlapped, segments, duration)
 
     def relabel_session(
         self, transcript: str, pieces: list[dict], enrollments: list[dict]
-    ) -> tuple[str, dict[str, str]]:
-        """即時聆聽結束時整場重標，回傳 (重標後逐字稿, {講者代號: 姓名})。
+    ) -> tuple[str, dict[str, str], list[dict]]:
+        """即時聆聽結束時整場重標，回傳 (重標後逐字稿, {講者代號: 姓名}, 多人同時發言標記)。
 
         pieces：[{"path": 錄音段, "skip": 開頭略過秒數, "start": 保留部分在整場的起點,
                   "length": 保留多長（選填，沒有就取到結尾）}]
@@ -123,22 +125,24 @@ class Diarizer:
         raw = output.get("exclusiveDiarization") or output.get("diarization") or []
         segments = to_session_time(raw, placements)
         if not segments:
-            return transcript, {}
+            return transcript, {}, []
         duration = max(start + (end - begin) for begin, end, start in placements)
         text, stats = relabel(transcript, segments, duration)
         logger.info("即時聆聽講者分離對齊：%s", stats)
+        overlapped = to_session_time(output.get("diarization") or [], placements)
+        overlaps = _safe_overlap_marks(text, overlapped, segments, duration)
         # 只有真的比對過聲紋才有姓名；純分群的結果不該被當成誰的名字
         prior = (
             speaker_prior_from_identify(output.get("voiceprints") or [], code_map(segments))
             if voiceprints else {}
         )
-        return text, prior
+        return text, prior, overlaps
 
     def _report(self) -> None:
         if self._on_call:
             self._on_call()
 
-    def _run(self, audio_path: Path) -> tuple[list[dict], float | None]:
+    def _run(self, audio_path: Path) -> tuple[list[dict], float | None, list[dict]]:
         # 音檔長度用原檔量：丟掉「時間戳超出音檔長度」的幻覺行靠的就是它
         duration = self._duration(audio_path)
         encoded = self._encode(audio_path)
@@ -148,7 +152,18 @@ class Diarizer:
         finally:
             Path(encoded).unlink(missing_ok=True)
         segments = output.get("exclusiveDiarization") or output.get("diarization") or []
-        return segments, duration
+        return segments, duration, output.get("diarization") or []
+
+
+def _safe_overlap_marks(
+    text: str, overlapped: list[dict], segments: list[dict], duration: float | None
+) -> list[dict]:
+    """重疊標記是附加資訊：算不出來只少了標記，不能賠上已經重標好的逐字稿。"""
+    try:
+        return overlap_marks(text, overlapped, code_map(segments), duration)
+    except Exception:
+        logger.exception("多人同時發言標記計算失敗，這場不標")
+        return []
 
 
 def build_diarizer(settings, on_call: Callable[[], None] | None = None) -> Diarizer | None:

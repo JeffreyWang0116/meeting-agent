@@ -52,6 +52,7 @@ class TaskStore(ABC):
         series: str | None = None,
         # 實際產出逐字稿的轉錄模型（過載時會換成備用模型）；貼上的逐字稿沒有
         transcribe_models: list[str] | None = None,
+        speaker_overlaps: list[dict] | None = None,
     ) -> str:
         """儲存一場會議的分析結果（可附逐字稿原文供 RAG 檢索、會議種類、本次專用詞彙），回傳 meeting_id。"""
 

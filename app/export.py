@@ -5,6 +5,8 @@ import csv
 import io
 from datetime import date, datetime, timedelta, timezone
 
+from app.transcription.segments import TIME_PREFIX_RE
+
 _PRIORITY_ZH = {"high": "高", "medium": "中", "low": "低"}
 _STATUS_ZH = {"todo": "待辦", "doing": "進行中", "done": "完成"}
 
@@ -62,6 +64,23 @@ def tasks_to_ics(meeting_title: str, tasks: list[dict]) -> str:
         ]
     lines.append("END:VCALENDAR")
     return "\r\n".join(lines) + "\r\n"
+
+
+def _with_overlap_note(line: str, overlaps: dict[str, list[str]]) -> str:
+    """有多人同時發言的行尾加註；同一秒的幾行共用一筆標記，所以扣掉本行自己。
+
+    本行講者不能用 speaker_of 判斷：它只認「講者X」代號，改名後講者欄是真名。
+    名字不可含冒號（speaker_rename.name_problem），所以「名字＋冒號」開頭就是本人。
+    """
+    matched = TIME_PREFIX_RE.match(line)
+    if not matched:
+        return line
+    rest = line[matched.end():]
+    others = [
+        n for n in overlaps.get(matched.group(1), [])
+        if not rest.startswith((f"{n}：", f"{n}:"))
+    ]
+    return f"{line}（與{'、'.join(others)}同時發言）" if others else line
 
 
 def meeting_report_md(meeting_record: dict, tasks: list[dict]) -> str:
@@ -126,7 +145,8 @@ def meeting_report_md(meeting_record: dict, tasks: list[dict]) -> str:
         ]
 
     transcript = [ln.strip() for ln in (meeting_record.get("transcript") or "").splitlines()]
-    transcript = [ln for ln in transcript if ln]
+    overlaps = {o["time"]: o.get("with") or [] for o in meeting_record.get("speaker_overlaps") or []}
+    transcript = [_with_overlap_note(ln, overlaps) for ln in transcript if ln]
     if transcript:
         # 每句之間空一行：Markdown 會把相鄰的行併成同一段
         lines += ["", "## 逐字稿", "", "\n\n".join(transcript)]

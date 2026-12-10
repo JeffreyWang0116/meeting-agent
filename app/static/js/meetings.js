@@ -160,7 +160,7 @@ function renderMeetings() {
   const view = document.getElementById("dTranscriptView");
   const d = meetingDetailCache[expandedMeetingId];
   if (view && d) {
-    if (d.transcript) renderChat(view, d.transcript, d.meeting.attendees);
+    if (d.transcript) renderChat(view, d.transcript, d.meeting.attendees, d.speaker_overlaps || []);
     else view.innerHTML = `<p class="empty-note">此會議沒有存逐字稿全文</p>`;
   }
   renderHome();
@@ -196,6 +196,7 @@ async function openMeetingFull(id) {
     renderResult({
       meeting_id: id,
       transcript: d.transcript,
+      speaker_overlaps: d.speaker_overlaps || [],
       analysis: {
         meeting: d.meeting,
         decisions: d.decisions || [],

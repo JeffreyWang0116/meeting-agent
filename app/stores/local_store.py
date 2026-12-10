@@ -64,6 +64,7 @@ class LocalJsonStore(TaskStore):
         agenda: list[str] | None = None,
         series: str | None = None,
         transcribe_models: list[str] | None = None,
+        speaker_overlaps: list[dict] | None = None,
     ) -> str:
         meeting_id = uuid.uuid4().hex[:12]
         created_at = datetime.now(timezone.utc).isoformat()
@@ -88,6 +89,8 @@ class LocalJsonStore(TaskStore):
             "off_agenda": dumped.get("off_agenda", []),
             "series": series,
             "transcribe_models": transcribe_models or [],
+            # 多人同時發言標記（見 app/transcription/speaker_align.overlap_marks）
+            "speaker_overlaps": speaker_overlaps or [],
         }
         task_records = [
             {

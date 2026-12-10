@@ -686,6 +686,12 @@
   }
   .line-body { flex: 1; min-width: 0; color: var(--ink); word-break: break-word; }
   .line-speaker { font-weight: 600; margin-right: 7px; }
+  /* 多人同時發言：提醒這句的講者與文字可能不準 */
+  .line-overlap {
+    display: inline-block; margin-right: 7px; padding: 0 6px; border-radius: 999px;
+    font-size: .72rem; color: var(--high); border: 1px solid currentColor; cursor: help;
+    vertical-align: 1px;
+  }
   .line-trans {
     color: var(--faint); font-size: .82rem; margin-top: 3px; padding-top: 3px;
     border-top: 1px dashed var(--border);

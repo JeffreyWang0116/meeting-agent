@@ -775,6 +775,7 @@ def create_app(
         terms: list[dict] | None = None,
         speaker_prior: dict[str, str] | None = None,
         attendees: list[str] | None = None,
+        speaker_overlaps: list[dict] | None = None,
     ) -> dict:
         usage.record("analysis")
         if correct_typos:
@@ -790,6 +791,7 @@ def create_app(
                 user=current_user(),
                 speaker_prior=speaker_prior,
                 attendees=attendees,
+                **({"speaker_overlaps": speaker_overlaps} if speaker_overlaps else {}),
             )
             log_activity("meeting.create", _title_of(result), result.get("meeting_id"))
             return result
@@ -1784,6 +1786,7 @@ def create_app(
             if speaker_prior is None:
                 speaker_prior = live_manager.voice_mapping(session_id, user=current_user())
             enrolled = live_manager.enrolled_names(session_id, user=current_user())
+            overlaps = live_manager.speaker_overlaps(session_id, user=current_user())
             transcript = live_manager.finish(session_id, user=current_user())
         except SessionNotFound as exc:
             raise HTTPException(status_code=404, detail=str(exc))
@@ -1803,6 +1806,7 @@ def create_app(
             speaker_prior=speaker_prior,
             # 會前登記的人＝使用者親自指認「這些人在場、姓名這樣寫」
             attendees=enrolled,
+            speaker_overlaps=overlaps,
         )
         # result 帶著校正後的 transcript，放在後面覆蓋原始版本。
         # speakers_matched/unmatched 讓前端說得出「預錄的 4 位認出了哪 2 位」——

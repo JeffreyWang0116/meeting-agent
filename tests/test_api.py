@@ -1237,7 +1237,7 @@ def test_media_upload_uses_injected_diarizer(tmp_path):
             return None
 
         def apply(self, future, transcript):
-            return "[0:00] 講者B：pyannote 重標過"
+            return "[0:00] 講者B：pyannote 重標過", []
 
     settings = Settings(gemini_api_key=None, data_dir=tmp_path)
     store = LocalJsonStore(tmp_path / "db.json")
@@ -1281,11 +1281,14 @@ class SessionDiarizer:
         return None
 
     def apply(self, future, transcript):
-        return transcript
+        return transcript, []
 
     def relabel_session(self, transcript, pieces, enrollments):
         self.calls.append((transcript, pieces, enrollments))
-        return "[0:00] 講者B：pyannote 整場重標", {"講者B": "王小明"}
+        return (
+            "[0:00] 講者B：pyannote 整場重標", {"講者B": "王小明"},
+            [{"time": "0:00", "with": ["講者C"]}],
+        )
 
 
 def test_live_finish_uses_diarizer_for_transcript_and_names(tmp_path):
@@ -1310,6 +1313,10 @@ def test_live_finish_uses_diarizer_for_transcript_and_names(tmp_path):
     assert "pyannote 整場重標" in body["transcript"]
     assert body["speakers_matched"] == {"講者B": "王小明"}
     assert body["speakers_unmatched"] == []
+    # 多人同時發言標記一路存進會議紀錄，歷史會議打開也看得到
+    assert body["speaker_overlaps"] == [{"time": "0:00", "with": ["講者C"]}]
+    saved = client.get(f"/api/meetings/{body['meeting_id']}").json()
+    assert saved["speaker_overlaps"] == [{"time": "0:00", "with": ["講者C"]}]
 
 
 class RecordingGeminiTranscriber:

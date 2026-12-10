@@ -81,6 +81,8 @@ class LiveSession:
     # pyannote 重標後的逐字稿。有值就代表代號已換成 pyannote 那套：finish() 回傳它、
     # 「重試分析」沿用它，不再重打 API（音檔在 finish 後就刪了）
     diarized_transcript: str | None = None
+    # 與 diarized_transcript 同時產生的多人同時發言標記（見 speaker_align.overlap_marks）
+    speaker_overlaps: list[dict] = field(default_factory=list)
     # 整場重標進行中時設下的旗標，做完（成功或失敗）才 set。長會議要跑好幾分鐘，
     # 期間斷線重按「重試分析」的請求等它，而不是再建一次 voiceprint（按個計費）
     diarize_done: threading.Event | None = None
@@ -524,7 +526,7 @@ class LiveSessionManager:
         # 另外交給 Gemini 聲紋比對（_match_names_after_relabel）
         use_voiceprints = getattr(self._diarizer, "voiceprints_enabled", True)
         try:
-            text, prior = self._diarizer.relabel_session(
+            text, prior, overlaps = self._diarizer.relabel_session(
                 transcript, pieces, enrollments if use_voiceprints else []
             )
         except Exception as exc:
@@ -535,6 +537,7 @@ class LiveSessionManager:
         with self._lock:
             session.diarized_transcript = text
             session.voice_result = dict(prior)
+            session.speaker_overlaps = list(overlaps)
         return dict(prior)
 
     def _match_names_after_relabel(
@@ -570,6 +573,12 @@ class LiveSessionManager:
             return sum(
                 1 for s in self._sessions.values() if not s.closed and s.last_active >= cutoff
             )
+
+    def speaker_overlaps(self, session_id: str, user: str = DEFAULT_USER) -> list[dict]:
+        """pyannote 重標時算出的多人同時發言標記；沒重標或失敗是空的。"""
+        session = self._get(session_id, user)
+        with self._lock:
+            return list(session.speaker_overlaps)
 
     def finish(self, session_id: str, user: str = DEFAULT_USER) -> str:
         session = self._get(session_id, user)

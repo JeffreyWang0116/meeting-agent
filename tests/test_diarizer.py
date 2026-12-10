@@ -101,13 +101,13 @@ def test_encoded_copy_is_deleted_even_when_diarize_fails(tmp_path):
 def test_apply_relabels_transcript_with_diarized_speakers(tmp_path):
     diarizer = make(tmp_path)
     future = diarizer.start(tmp_path / "meeting.wav")
-    assert diarizer.apply(future, TRANSCRIPT) == "[0:00] 講者A：主席請\n[0:05] 講者B：謝謝主席"
+    assert diarizer.apply(future, TRANSCRIPT)[0] == "[0:00] 講者A：主席請\n[0:05] 講者B：謝謝主席"
 
 
 def test_apply_uses_source_duration_to_drop_hallucinated_lines(tmp_path):
     diarizer = make(tmp_path, duration=lambda path: 10.0)
     future = diarizer.start(tmp_path / "meeting.wav")
-    text = diarizer.apply(future, TRANSCRIPT + "\n[5:24:40] 講者A：休息十分鐘")
+    text = diarizer.apply(future, TRANSCRIPT + "\n[5:24:40] 講者A：休息十分鐘")[0]
     assert "休息十分鐘" not in text
 
 
@@ -115,13 +115,13 @@ def test_apply_falls_back_to_plain_diarization_when_exclusive_missing(tmp_path):
     output = {"diarization": [{"speaker": "SPEAKER_07", "start": 0, "end": 9}]}
     diarizer = make(tmp_path, FakeClient(output=output))
     future = diarizer.start(tmp_path / "meeting.wav")
-    assert diarizer.apply(future, TRANSCRIPT) == "[0:00] 講者A：主席請\n[0:05] 講者A：謝謝主席"
+    assert diarizer.apply(future, TRANSCRIPT)[0] == "[0:00] 講者A：主席請\n[0:05] 講者A：謝謝主席"
 
 
 def test_apply_keeps_gemini_labels_when_pyannote_fails(tmp_path):
     diarizer = make(tmp_path, FakeClient(error=PyannoteError("HTTP 402")))
     future = diarizer.start(tmp_path / "meeting.wav")
-    assert diarizer.apply(future, TRANSCRIPT) == TRANSCRIPT
+    assert diarizer.apply(future, TRANSCRIPT)[0] == TRANSCRIPT
 
 
 def test_apply_keeps_gemini_labels_when_encoding_fails(tmp_path):
@@ -129,13 +129,13 @@ def test_apply_keeps_gemini_labels_when_encoding_fails(tmp_path):
         raise RuntimeError("ffmpeg missing")
     diarizer = make(tmp_path, encode=broken)
     future = diarizer.start(tmp_path / "meeting.wav")
-    assert diarizer.apply(future, TRANSCRIPT) == TRANSCRIPT
+    assert diarizer.apply(future, TRANSCRIPT)[0] == TRANSCRIPT
 
 
 def test_apply_keeps_gemini_labels_when_nothing_was_detected(tmp_path):
     diarizer = make(tmp_path, FakeClient(output={"exclusiveDiarization": []}))
     future = diarizer.start(tmp_path / "meeting.wav")
-    assert diarizer.apply(future, TRANSCRIPT) == TRANSCRIPT
+    assert diarizer.apply(future, TRANSCRIPT)[0] == TRANSCRIPT
 
 
 def test_each_pyannote_job_is_reported_for_usage_stats(tmp_path):
@@ -148,7 +148,7 @@ def test_each_pyannote_job_is_reported_for_usage_stats(tmp_path):
 def test_unknown_duration_never_drops_lines(tmp_path):
     diarizer = make(tmp_path, duration=lambda path: None)
     future = diarizer.start(tmp_path / "meeting.wav")
-    assert "休息" in diarizer.apply(future, TRANSCRIPT + "\n[5:24:40] 講者A：休息")
+    assert "休息" in diarizer.apply(future, TRANSCRIPT + "\n[5:24:40] 講者A：休息")[0]
 
 
 # ---- 建不建 ----
@@ -206,7 +206,7 @@ def test_relabel_session_concats_chunks_skipping_overlap_then_diarizes(tmp_path)
     client = FakeClient(output=LIVE_OUTPUT)
     diarizer = make(tmp_path, client, concat=fake_concat([45.0, 42.0], concat_calls))
 
-    text, prior = diarizer.relabel_session(LIVE_TRANSCRIPT, live_pieces(tmp_path), [])
+    text, prior, _ = diarizer.relabel_session(LIVE_TRANSCRIPT, live_pieces(tmp_path), [])
 
     (pieces, dest), = concat_calls
     assert pieces == [(tmp_path / "chunk_000.webm", 0.0), (tmp_path / "chunk_001.webm", 3.0)]
@@ -228,7 +228,7 @@ def test_relabel_session_with_enrollments_identifies_and_returns_names(tmp_path)
     )
     enrollments = [{"name": "王小明", "path": tmp_path / "enroll_00.webm"}]
 
-    text, prior = diarizer.relabel_session(LIVE_TRANSCRIPT, live_pieces(tmp_path), enrollments)
+    text, prior, _ = diarizer.relabel_session(LIVE_TRANSCRIPT, live_pieces(tmp_path), enrollments)
 
     assert encode_calls == [(tmp_path / "enroll_00.webm", 30)]  # voiceprint 樣本上限 30 秒
     assert client.voiceprinted == [tmp_path / "enroll_00_vp.ogg"]
@@ -257,7 +257,7 @@ def test_relabel_session_falls_back_to_plain_diarize_when_no_voiceprint_survives
     client = FakeClient(output=LIVE_OUTPUT)
     client.voiceprint_errors = {"enroll": PyannoteError("HTTP 402")}
     diarizer = make(tmp_path, client, concat=fake_concat([45.0, 42.0], []))
-    _, prior = diarizer.relabel_session(
+    _, prior, _ = diarizer.relabel_session(
         LIVE_TRANSCRIPT, live_pieces(tmp_path),
         [{"name": "王小明", "path": tmp_path / "enroll_00.webm"}],
     )
@@ -310,7 +310,7 @@ def test_relabel_session_never_creates_voiceprints_when_disabled(tmp_path):
     diarizer = make(
         tmp_path, client, concat=fake_concat([45.0, 42.0], []), voiceprints_enabled=False,
     )
-    _, prior = diarizer.relabel_session(
+    _, prior, _ = diarizer.relabel_session(
         LIVE_TRANSCRIPT, live_pieces(tmp_path),
         [{"name": "王小明", "path": tmp_path / "enroll_00.webm"}],
     )
@@ -342,3 +342,66 @@ def test_relabel_session_passes_piece_lengths_to_concat(tmp_path):
     diarizer.relabel_session(LIVE_TRANSCRIPT, pieces, [])
     (sent, _), = concat_calls
     assert sent == [(tmp_path / "chunk_000.webm", 0.0, 45.0), (tmp_path / "chunk_001.webm", 10.0)]
+
+
+# ---- 多人同時發言：用 pyannote 允許重疊的 diarization 另外標出來 ----
+
+OVERLAP_OUTPUT = {
+    "exclusiveDiarization": [
+        {"speaker": "SPEAKER_00", "start": 0, "end": 4.5},
+        {"speaker": "SPEAKER_01", "start": 5, "end": 9},
+    ],
+    "diarization": [
+        {"speaker": "SPEAKER_00", "start": 0, "end": 4.5},
+        {"speaker": "SPEAKER_01", "start": 3, "end": 9},
+    ],
+}
+
+
+def test_apply_returns_overlap_marks_from_the_overlapping_diarization(tmp_path):
+    diarizer = make(tmp_path, FakeClient(output=OVERLAP_OUTPUT))
+    future = diarizer.start(tmp_path / "meeting.wav")
+    text, overlaps = diarizer.apply(future, TRANSCRIPT)
+    assert text == "[0:00] 講者A：主席請\n[0:05] 講者B：謝謝主席"
+    assert overlaps == [{"time": "0:00", "with": ["講者B"]}]
+
+
+def test_apply_without_overlapping_diarization_has_no_marks(tmp_path):
+    diarizer = make(tmp_path)
+    future = diarizer.start(tmp_path / "meeting.wav")
+    assert diarizer.apply(future, TRANSCRIPT)[1] == []
+
+
+def test_apply_failure_returns_no_marks(tmp_path):
+    diarizer = make(tmp_path, FakeClient(error=PyannoteError("HTTP 402")))
+    future = diarizer.start(tmp_path / "meeting.wav")
+    assert diarizer.apply(future, TRANSCRIPT) == (TRANSCRIPT, [])
+
+
+def test_overlap_bug_only_loses_the_marks(tmp_path, monkeypatch):
+    import app.transcription.diarizer as module
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("bug")
+    monkeypatch.setattr(module, "overlap_marks", broken)
+    diarizer = make(tmp_path, FakeClient(output=OVERLAP_OUTPUT))
+    future = diarizer.start(tmp_path / "meeting.wav")
+    assert diarizer.apply(future, TRANSCRIPT) == (
+        "[0:00] 講者A：主席請\n[0:05] 講者B：謝謝主席", []
+    )
+
+
+def test_relabel_session_returns_overlap_marks_in_session_time(tmp_path):
+    output = {
+        **LIVE_OUTPUT,
+        # 串接檔 50~55 秒＝整場 53~58 秒；SPEAKER_01 在串接檔 52~54 秒插話
+        "diarization": [
+            {"speaker": "SPEAKER_01", "start": 5, "end": 15},
+            {"speaker": "SPEAKER_00", "start": 50, "end": 55},
+            {"speaker": "SPEAKER_01", "start": 52, "end": 54},
+        ],
+    }
+    diarizer = make(tmp_path, FakeClient(output=output), concat=fake_concat([45.0, 42.0], []))
+    text, _, overlaps = diarizer.relabel_session(LIVE_TRANSCRIPT, live_pieces(tmp_path), [])
+    assert text == "[0:10] 講者A：第一段\n[0:53] 講者B：第二段"
+    assert overlaps == [{"time": "0:53", "with": ["講者A"]}]

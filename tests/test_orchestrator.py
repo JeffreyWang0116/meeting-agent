@@ -120,3 +120,45 @@ def test_pasted_transcript_has_no_transcribe_models(orchestrator):
     pipeline, store = orchestrator
     result = pipeline.process_transcript("志明：我下週一前把 prompt 寫好")
     assert store.get_meeting(result["meeting_id"]).get("transcribe_models", []) == []
+
+
+# ---- 多人同時發言標記 ----
+
+def test_speaker_overlaps_are_saved_and_returned(orchestrator):
+    pipeline, store = orchestrator
+    marks = [{"time": "0:05", "with": ["講者B"]}]
+    result = pipeline.process_transcript(
+        "[0:05] 講者A：我下週一前把 prompt 寫好", speaker_overlaps=marks
+    )
+    assert result["speaker_overlaps"] == marks
+    assert store.get_meeting(result["meeting_id"])["speaker_overlaps"] == marks
+
+
+def test_speaker_overlaps_default_to_empty(orchestrator):
+    pipeline, store = orchestrator
+    result = pipeline.process_transcript("志明：我下週一前把 prompt 寫好")
+    assert result["speaker_overlaps"] == []
+    assert store.get_meeting(result["meeting_id"])["speaker_overlaps"] == []
+
+
+def test_prior_names_also_replace_codes_in_overlap_marks(orchestrator):
+    pipeline, store = orchestrator
+    result = pipeline.process_transcript(
+        "[0:05] 講者A：我先講\n[0:09] 講者B：我補充",
+        speaker_prior={"講者B": "吳宗憲"},
+        speaker_overlaps=[{"time": "0:05", "with": ["講者B", "講者C"]}],
+    )
+    expected = [{"time": "0:05", "with": ["吳宗憲", "講者C"]}]
+    assert result["speaker_overlaps"] == expected
+    assert store.get_meeting(result["meeting_id"])["speaker_overlaps"] == expected
+
+
+def test_rejected_prior_leaves_overlap_codes_alone(orchestrator):
+    pipeline, _ = orchestrator
+    # 講者Z 不在逐字稿裡：整批姓名都不套用，標記也維持代號
+    result = pipeline.process_transcript(
+        "[0:05] 講者A：我先講",
+        speaker_prior={"講者Z": "吳宗憲"},
+        speaker_overlaps=[{"time": "0:05", "with": ["講者B"]}],
+    )
+    assert result["speaker_overlaps"] == [{"time": "0:05", "with": ["講者B"]}]
