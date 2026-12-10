@@ -350,7 +350,7 @@
   }
 
   /* 音量表：錄之前就看得到「這支麥克風現在收到多大聲」，不必錄完再驗屍 */
-  .enroll-meter-row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .enroll-meter-row { display: flex; align-items: center; gap: 10px; margin: 14px 0 12px; }
   .enroll-meter {
     flex: 1 1 auto; height: 8px; min-width: 60px; overflow: hidden;
     background: var(--card-2); border: 1px solid var(--border); border-radius: 999px;
