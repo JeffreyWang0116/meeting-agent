@@ -19,13 +19,14 @@ from app.transcription import media
 from app.transcription.segments import (
     chunk_hint,
     collect_speakers,
+    assemble,
     drop_empty_lines,
-    drop_lines_before,
     first_timestamp_seconds,
     format_time,
     last_timestamp_seconds,
     merge_fragments,
     normalize_timestamps,
+    own_lines,
     shift_timestamps,
     speaker_label_ratio,
     speaker_sample_span,
@@ -43,6 +44,9 @@ _SAFE_AUDIO_EXTS = media.GEMINI_AUDIO_EXTS
 # 講者標註會整份消失、時間戳也會漂到比實際長度多 3 分鐘；同一支影片只取前 3
 # 分鐘則講者分得又快又準。模型在長音訊上顯然會放棄逐句標註，只能靠分段迴避。
 DEFAULT_CHUNK_THRESHOLD_SECONDS = 360  # 6 分鐘
+# 上傳分段時每段在切點後多錄的秒數：切點前開始的句子要講得完。附近有停頓的
+# 切點用不到，硬切（附近 20 秒都沒停頓）時最長的一句也大多在這之內
+UPLOAD_TAIL_SECONDS = 10
 
 # 一段裡有講者標籤的行數低於這個比例，就當作「模型這輪放棄標講者」而重試。
 # 實測同一段快速交鋒的質詢音訊、同一個模型（當時還設著 temperature=0，Gemini 3.6 起
@@ -213,9 +217,11 @@ class GeminiTranscriber:
         audio_path = self._ensure_audio(Path(path))
         duration = media.audio_duration(audio_path) if media.ffmpeg_available() else None
 
-        chunks = self._plan_chunks(audio_path, duration)
+        chunks, segments = self._plan_chunks(audio_path, duration)
         if chunks:
-            text = self._transcribe_chunked(chunks, on_progress, hint, user, diarization)
+            text = self._transcribe_chunked(
+                chunks, on_progress, hint, user, diarization, segments
+            )
         else:
             text = self._transcribe_whole(audio_path, on_progress, hint, duration, user)
         # 提示裡要求過一行一句，模型還是常拆；縫合後再併一次，接縫兩邊的半句也接得回來
@@ -266,22 +272,35 @@ class GeminiTranscriber:
             on_progress(1.0, "" if sent else text)
         return text
 
-    def _plan_chunks(self, audio_path: Path, duration: float | None = None) -> list[Path]:
-        """長音檔就切段，回傳片段清單；不需要或做不到分段時回傳空 list。"""
+    def _plan_chunks(
+        self, audio_path: Path, duration: float | None = None
+    ) -> tuple[list[Path], list[dict]]:
+        """長音檔就切段，回傳 (片段清單, 各段負責範圍)；不需要或做不到分段時回傳空的。
+
+        切點吸附到附近的停頓（media.plan_cuts），每段再多錄 UPLOAD_TAIL_SECONDS
+        的尾巴，切點前開始的句子才講得完；每一行歸誰由 segments.assemble 決定。
+        """
         if self.chunk_seconds <= 0 or not media.ffmpeg_available():
-            return []
+            return [], []
         if duration is None:
             duration = media.audio_duration(audio_path)
         if duration is None or duration <= DEFAULT_CHUNK_THRESHOLD_SECONDS:
-            return []
+            return [], []
+        try:
+            silences = media.find_silences(audio_path)
+        except media.MediaError as exc:
+            logger.warning("偵測停頓失敗（%s），改在固定位置切段", exc)
+            silences = []
+        segments = media.plan_cuts(duration, self.chunk_seconds, silences)
         try:
             chunks = media.split_audio(
-                audio_path, self.chunk_seconds, overlap_seconds=self.overlap_seconds
+                audio_path, self.chunk_seconds, overlap_seconds=self.overlap_seconds,
+                segments=segments, tail_seconds=UPLOAD_TAIL_SECONDS,
             )
         except media.MediaError as exc:
             # 切不動就照舊整份送出：品質可能較差，但不該讓整個轉錄失敗
             logger.warning("音檔分段失敗（%s），改為整份轉錄", exc)
-            return []
+            return [], []
         if len(chunks) > 1:
             # 切段到第一段吐出時間戳之前，進度條完全不動。這行是那段空白的第一個
             # 座標：知道切成幾段，才知道總共要等幾輪
@@ -289,14 +308,21 @@ class GeminiTranscriber:
                 "音檔 %.0f 秒切成 %d 段（每段 %d 秒）",
                 duration, len(chunks), self.chunk_seconds,
             )
-        return chunks if len(chunks) > 1 else []
+        return (chunks, segments) if len(chunks) > 1 else ([], [])
 
     def _transcribe_chunked(
         self, chunks, on_progress, hint: str | None, user: str = DEFAULT_USER,
-        diarization: Future | None = None,
+        diarization: Future | None = None, segments: list[dict] | None = None,
     ) -> str:
         """逐段轉錄再縫合：時間戳平移回整場時間，講者標籤跨段沿用同一組。"""
-        parts: list[str] = []
+        if not segments or len(segments) != len(chunks):
+            segments = [
+                {"own_start": i * self.chunk_seconds,
+                 "own_end": (i + 1) * self.chunk_seconds, "forced": True}
+                for i in range(len(chunks))
+            ]
+        parts: list[str] = []  # 各段自己負責的行（預覽、接縫檢查用）
+        pieces: list[dict] = []  # 給 assemble 的原始轉錄與負責範圍
         speakers: list[str] = []
         retries_left = self.max_retry_calls  # 整個檔案共用的重試預算
         chunk_dir = chunks[0].parent
@@ -333,13 +359,21 @@ class GeminiTranscriber:
             return report
         try:
             for index, chunk in enumerate(chunks):
-                # own_start：本段「負責」的內容從整場的第幾秒開始
+                # own_start / own_end：本段「負責」的範圍（整場秒數）
                 # audio_start：本段音訊實際的起點（第二段起會往前多抓重疊）
-                own_start = index * self.chunk_seconds
+                own_start = segments[index]["own_start"]
+                own_end = segments[index]["own_end"]
                 audio_start = (
                     own_start if index == 0
                     else max(0, own_start - self.overlap_seconds)
                 )
+                piece = {
+                    "text": "", "audio_start": audio_start,
+                    "own_start": own_start if index else None,
+                    "own_end": own_end if index < len(chunks) - 1 else None,
+                    "forced": bool(segments[index].get("forced")),
+                }
+                pieces.append(piece)
                 # 每一段都要帶分段提示（含「即使只有一位講者也要標註」），
                 # 並附上已出現的講者清單與重疊處的對照樣本讓標籤接得起來。
                 # 第一段若沒標講者，後面就沒有清單可沿用，整條一致性會失效
@@ -377,8 +411,9 @@ class GeminiTranscriber:
                     # 下一段的開頭跟這份樣本差了一整段，照舊送出就是叫模型拿對不上
                     # 的文字去配聲音。講者清單不受影響，仍然沿用
                     previous_tail = ""
-                    marker = self._gap_marker(own_start, own_start + self.chunk_seconds)
+                    marker = self._gap_marker(own_start, own_end)
                     parts.append(marker)
+                    piece.update(text=marker, forced=False)
                     if on_progress:
                         on_progress(
                             (index + 1) / len(chunks),
@@ -396,9 +431,10 @@ class GeminiTranscriber:
                 # 用本段（chunk 本地時間戳，尚未平移）的文字剪樣本——樣本要從
                 # chunk 這個實體音檔剪，時間軸得跟這份逐字稿的時間戳對得上
                 self._grow_voice_book(voice_book, text, chunk)
-                text = shift_timestamps(text, audio_start)
-                if index:  # 重疊那段前一輪已經轉過了，依絕對時間濾掉避免重複
-                    text = drop_lines_before(text, own_start)
+                piece["text"] = shift_timestamps(text, audio_start)
+                # 前導是前一段的、尾巴是下一段的，只留本段負責的行；硬切點兩邊的
+                # 句子由最後的 assemble 決定用哪一段的版本
+                text = own_lines(piece["text"], piece["own_start"], piece["own_end"])
                 if not text.strip():
                     continue
                 self._check_seam(parts, text, index)
@@ -416,7 +452,7 @@ class GeminiTranscriber:
             shutil.rmtree(chunk_dir, ignore_errors=True)
         if last_error is not None and not transcribed:
             raise last_error
-        return "\n".join(parts).strip()
+        return assemble(pieces)
 
     @staticmethod
     def _check_seam(parts: list[str], text: str, index: int) -> None:

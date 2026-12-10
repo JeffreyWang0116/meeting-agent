@@ -261,3 +261,65 @@ def test_concat_for_diarization_trims_each_piece_to_its_length(monkeypatch, tmp_
     first, second, _ = commands
     assert first[first.index("-t") + 1] == "47.500"
     assert "-t" not in second
+
+
+# ---- 上傳長音檔：切在停頓處 ----
+
+SILENCEDETECT_STDERR = """
+[silencedetect @ 0x1] silence_start: 236.512
+[silencedetect @ 0x1] silence_end: 237.4 | silence_duration: 0.888
+[silencedetect @ 0x1] silence_start: 251.0
+[silencedetect @ 0x1] silence_end: 252.0 | silence_duration: 1.0
+[silencedetect @ 0x1] silence_start: 598.2
+"""
+
+
+def test_find_silences_parses_ffmpeg_output(monkeypatch, tmp_path):
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr=SILENCEDETECT_STDERR)
+
+    monkeypatch.setattr(media.subprocess, "run", fake_run)
+    monkeypatch.setattr(media, "audio_duration", lambda p: 600.0)
+    silences = media.find_silences(tmp_path / "a.wav")
+    assert silences == [(236.512, 237.4), (251.0, 252.0), (598.2, 600.0)]
+    af = captured["cmd"][captured["cmd"].index("-af") + 1]
+    assert af == "silencedetect=noise=-35dB:d=0.3"
+
+
+def test_plan_cuts_snaps_to_the_nearest_pause():
+    segs = media.plan_cuts(600, 240, [(236.5, 237.4), (251.0, 252.0)])
+    assert segs[0] == {"own_start": 0.0, "own_end": 236.6, "forced": False}
+    assert segs[1]["own_start"] == 236.6
+    assert segs[-1]["own_end"] == 600
+
+
+def test_plan_cuts_forces_the_cut_when_no_pause_is_near():
+    segs = media.plan_cuts(600, 240, [(100.0, 101.0)])
+    assert segs[0] == {"own_start": 0.0, "own_end": 240.0, "forced": True}
+    assert segs[1] == {"own_start": 240.0, "own_end": 480.0, "forced": True}
+    assert segs[2] == {"own_start": 480.0, "own_end": 600, "forced": False}
+
+
+def test_split_audio_with_segments_adds_lead_and_tail(monkeypatch, tmp_path):
+    commands = []
+
+    def fake_run(cmd, **kwargs):
+        commands.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(media.subprocess, "run", fake_run)
+    monkeypatch.setattr(media, "audio_duration", lambda p: 600.0)
+    segs = [
+        {"own_start": 0.0, "own_end": 236.6, "forced": False},
+        {"own_start": 236.6, "own_end": 600.0, "forced": False},
+    ]
+    media.split_audio(tmp_path / "a.wav", 240, tmp_path / "out", overlap_seconds=20,
+                      segments=segs, tail_seconds=10)
+    first, second = commands
+    assert first[first.index("-ss") + 1] == "0.000"
+    assert first[first.index("-t") + 1] == "246.600"   # 尾巴多錄 10 秒
+    assert second[second.index("-ss") + 1] == "216.600"  # 前導往前 20 秒
+    assert second[second.index("-t") + 1] == "383.400"   # 最後一段沒有尾巴

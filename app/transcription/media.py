@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -218,17 +219,87 @@ def cut_clip(
     return output_path
 
 
+# 上傳長音檔分段：切點吸附到附近的停頓，一句話才不會被切成兩半
+SILENCE_NOISE_DB = -35
+SILENCE_MIN_SECONDS = 0.3
+SNAP_SECONDS = 20.0          # 切點最多偏離預定位置這麼多秒
+CUT_AFTER_SILENCE = 0.1      # 切在安靜開始後一點點，避開前一句的尾音
+_SILENCE_START_RE = re.compile(r"silence_start:\s*(-?[\d.]+)")
+_SILENCE_END_RE = re.compile(r"silence_end:\s*(-?[\d.]+)")
+
+
+def find_silences(input_path: str | Path) -> list[tuple[float, float]]:
+    """用 ffmpeg silencedetect 找出所有停頓，回傳 [(開始秒, 結束秒)]。
+
+    結尾還在安靜中的那一段沒有 silence_end，用音檔長度補上。
+    """
+    ffmpeg = _ffmpeg_cmd() or "ffmpeg"
+    cmd = [ffmpeg, "-hide_banner", "-nostats", "-i", str(input_path),
+           "-af", f"silencedetect=noise={SILENCE_NOISE_DB}dB:d={SILENCE_MIN_SECONDS}",
+           "-f", "null", "-"]
+    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    if proc.returncode != 0:
+        raise MediaError(f"ffmpeg 偵測停頓失敗：{(proc.stderr or '').strip()[-500:]}")
+    silences: list[tuple[float, float]] = []
+    start: float | None = None
+    for line in (proc.stderr or "").splitlines():
+        m = _SILENCE_START_RE.search(line)
+        if m:
+            start = max(0.0, float(m.group(1)))
+            continue
+        m = _SILENCE_END_RE.search(line)
+        if m and start is not None:
+            silences.append((start, float(m.group(1))))
+            start = None
+    if start is not None:
+        silences.append((start, audio_duration(input_path) or start))
+    return silences
+
+
+def plan_cuts(
+    duration: float, chunk_seconds: float, silences: list[tuple[float, float]],
+    snap_seconds: float = SNAP_SECONDS,
+) -> list[dict]:
+    """決定每段負責的範圍：[{"own_start", "own_end", "forced"}]。
+
+    每個切點從「上個切點＋chunk_seconds」出發，吸附到前後 snap_seconds 內最近的
+    停頓；附近沒有停頓才照原位硬切（forced），交給 segments.assemble 的接縫規則。
+    """
+    points = [round(a + CUT_AFTER_SILENCE, 3) for a, _ in silences]
+    segments: list[dict] = []
+    start = 0.0
+    while start + chunk_seconds < duration:
+        nominal = start + chunk_seconds
+        near = [
+            p for p in points
+            if abs(p - nominal) <= snap_seconds and start + chunk_seconds / 2 < p < duration
+        ]
+        if near:
+            cut = min(near, key=lambda p: abs(p - nominal))
+            forced = False
+        else:
+            cut, forced = round(nominal, 3), True
+        segments.append({"own_start": start, "own_end": cut, "forced": forced})
+        start = cut
+    segments.append({"own_start": start, "own_end": duration, "forced": False})
+    return segments
+
+
 def split_audio(
     input_path: str | Path,
     chunk_seconds: int,
     output_dir: str | Path | None = None,
     overlap_seconds: int = 0,
+    segments: list[dict] | None = None,
+    tail_seconds: float = 0,
 ) -> list[Path]:
-    """把音檔切成每段 chunk_seconds 秒，回傳依序排好的片段路徑。
+    """把音檔切段，回傳依序排好的片段路徑。
 
-    overlap_seconds > 0 時，第二段起會往前多抓這麼多秒——讓轉錄模型聽得到
+    segments：plan_cuts 決定的負責範圍；沒給就每 chunk_seconds 秒一段。
+    overlap_seconds > 0 時，第二段起會往前多抓這麼多秒（前導）——讓轉錄模型聽得到
     前一段的結尾，才有辦法把同一個嗓音對應回既有的講者標籤（只給名單沒用，
-    模型沒聽過前一段）。重疊的內容由呼叫端依時間戳濾掉。
+    模型沒聽過前一段）。tail_seconds 是切點後多錄的尾巴（最後一段沒有），切點前
+    開始的句子才講得完。前導與尾巴裡的內容由呼叫端依負責範圍分配。
 
     輸出統一是單聲道 16kHz WAV，與 extract_audio 一致。
     """
@@ -238,18 +309,25 @@ def split_audio(
     duration = audio_duration(input_path)
     if duration is None:
         raise MediaError("取不到音檔長度，無法分段")
+    if segments is None:
+        segments = []
+        own_start = 0.0
+        while own_start < duration:
+            segments.append({"own_start": own_start,
+                             "own_end": min(duration, own_start + chunk_seconds)})
+            own_start += chunk_seconds
 
     ffmpeg = _ffmpeg_cmd() or "ffmpeg"
     paths: list[Path] = []
-    index, own_start = 0, 0.0
-    while own_start < duration:
-        # 第一段不需要重疊（前面沒有東西可對照）
-        seek = own_start if index == 0 else max(0.0, own_start - overlap_seconds)
-        length = own_start + chunk_seconds - seek
+    for index, seg in enumerate(segments):
+        # 第一段不需要前導（前面沒有東西可對照）
+        seek = seg["own_start"] if index == 0 else max(0.0, seg["own_start"] - overlap_seconds)
+        last = index == len(segments) - 1
+        end = seg["own_end"] if last else min(duration, seg["own_end"] + tail_seconds)
         dest = out_dir / f"chunk_{index:03d}.wav"
         cmd = [
             ffmpeg, "-y",
-            "-ss", f"{seek:.3f}", "-t", f"{length:.3f}",
+            "-ss", f"{seek:.3f}", "-t", f"{end - seek:.3f}",
             "-i", str(input_path),
             "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
             str(dest),
@@ -258,6 +336,4 @@ def split_audio(
         if proc.returncode != 0:
             raise MediaError(f"ffmpeg 分段失敗：{(proc.stderr or '').strip()[-500:]}")
         paths.append(dest)
-        own_start += chunk_seconds
-        index += 1
     return paths

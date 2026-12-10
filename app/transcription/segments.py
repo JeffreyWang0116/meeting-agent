@@ -479,6 +479,15 @@ def _last_timed_line(text: str) -> tuple[int, int] | None:
     return None
 
 
+def _has_line_near(text: str, seconds: float) -> bool:
+    """下一段有沒有一行與這個時間對得上——沒有就是模型漏轉，換過去整句就沒了。"""
+    for line in text.split("\n"):
+        m = TIME_PREFIX_RE.match(line)
+        if m and abs(parse_time_label(m.group(1)) - seconds) <= SEAM_TOLERANCE_SECONDS:
+            return True
+    return False
+
+
 def assemble(pieces: list[dict]) -> str:
     """把依錄音順序排好的各段組成整場逐字稿。
 
@@ -488,7 +497,8 @@ def assemble(pieces: list[dict]) -> str:
 
     強制切段可能切在一句話中間：前一段只聽到切點加尾巴，句子被截斷；下一段早在
     切點前就開錄了，通常聽到整句。所以前一段的最後一行若在下一段開錄之後才開始，
-    改用下一段的版本。在停頓處切的不做這件事——不會有句子跨過停頓。
+    改用下一段的版本（下一段要真的有一行對得上這個時間，模型漏轉的話維持前一段
+    的）。在停頓處切的不做這件事——不會有句子跨過停頓。
     """
     owned: list[str] = []
     lowered: dict[int, float] = {}  # 下一段的 own_start 因接縫往前挪到哪裡
@@ -505,7 +515,7 @@ def assemble(pieces: list[dict]) -> str:
             audio_start = nxt.get("audio_start")
             if last and audio_start is not None and (
                 last[1] >= audio_start + SEAM_TOLERANCE_SECONDS
-            ):
+            ) and _has_line_near(nxt["text"], last[1]):
                 kept = "\n".join(kept.split("\n")[: last[0]]).strip()
                 lowered[index + 1] = last[1] - SEAM_TOLERANCE_SECONDS
         owned.append(kept)

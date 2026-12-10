@@ -178,10 +178,15 @@ class FakeChunkedSetup:
 
         monkeypatch.setattr(media, "ffmpeg_available", lambda: True)
         monkeypatch.setattr(media, "audio_duration", lambda p: duration)
-        monkeypatch.setattr(
-            media, "split_audio",
-            lambda p, secs, output_dir=None, overlap_seconds=0: list(self.chunks),
-        )
+        self.silences = []
+        self.split_kwargs = {}
+
+        def fake_split(p, secs, output_dir=None, overlap_seconds=0, **kwargs):
+            self.split_kwargs = kwargs
+            return list(self.chunks)
+
+        monkeypatch.setattr(media, "split_audio", fake_split)
+        monkeypatch.setattr(media, "find_silences", lambda p: list(self.silences))
 
         self.texts = dict(zip((str(c) for c in self.chunks), chunk_texts))
 
@@ -670,6 +675,35 @@ def test_chunk_fully_inside_overlap_is_skipped(monkeypatch, tmp_path):
     text = setup.transcriber(chunk_seconds=240, overlap_seconds=20).transcribe(src)
     assert text == "[0:05] 講者A：第一段"
     assert not text.endswith("\n")
+
+
+def test_sentence_spanning_a_forced_cut_is_kept_whole(monkeypatch, tmp_path):
+    """附近找不到停頓、只能硬切：切點前開始的那句用下一段聽到的完整版本。"""
+    src = tmp_path / "long.wav"
+    src.write_bytes(b"RIFF-fake")
+    setup = FakeChunkedSetup(monkeypatch, tmp_path, duration=600, chunk_texts=[
+        "[0:05] 講者A：開頭\n[3:58] 講者A：跨過切點的一",
+        # 這段音訊從 3:40 開始，[0:18] = 3:58
+        "[0:18] 講者A：跨過切點的一句話\n[0:40] 講者B：好",
+    ])
+    text = setup.transcriber(chunk_seconds=240, overlap_seconds=20).transcribe(src)
+    assert text == "[0:05] 講者A：開頭\n[3:58] 講者A：跨過切點的一句話\n[4:20] 講者B：好"
+
+
+def test_cuts_snap_to_pauses_and_chunks_get_a_tail(monkeypatch, tmp_path):
+    src = tmp_path / "long.wav"
+    src.write_bytes(b"RIFF-fake")
+    setup = FakeChunkedSetup(monkeypatch, tmp_path, duration=400, chunk_texts=[
+        "[0:05] 講者A：一\n[3:58] 講者B：停頓後的新句子",
+        "[0:21] 講者B：停頓後的新句子\n[0:40] 講者A：二",
+    ])
+    setup.silences = [(236.5, 237.4)]
+    text = setup.transcriber(chunk_seconds=240, overlap_seconds=20).transcribe(src)
+    segments = setup.split_kwargs["segments"]
+    assert segments[0]["own_end"] == 236.6 and segments[0]["forced"] is False
+    assert setup.split_kwargs["tail_seconds"] > 0
+    # 第二段音訊從 216.6 秒開始：[0:21] = 3:57.6 → 歸第二段，只出現一次
+    assert text.count("停頓後的新句子") == 1
 
 
 # ---- 串流轉錄：進度要一路動，不能卡在 10% 再跳完成 ----

@@ -651,3 +651,12 @@ def test_assemble_legacy_overlap_only_matches_old_behaviour():
         _piece("[0:42] 講者A：大家好\n[0:47] 講者A：今天要談排程", 42, 45, None),
     ]
     assert assemble(pieces) == "[0:00] 講者A：大家好\n[0:47] 講者A：今天要談排程"
+
+
+def test_forced_seam_keeps_previous_line_when_next_missed_it():
+    """下一段聽得到那句，但模型漏轉了：不能兩邊都沒有。"""
+    pieces = [
+        _piece("[0:30] 講者A：甲\n[0:50] 講者A：被切斷的一句", 0, None, 55, forced=True),
+        _piece("[1:02] 講者B：好，收到", 37, 55, None),
+    ]
+    assert assemble(pieces) == "[0:30] 講者A：甲\n[0:50] 講者A：被切斷的一句\n[1:02] 講者B：好，收到"
