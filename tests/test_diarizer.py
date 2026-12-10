@@ -329,3 +329,16 @@ def test_build_diarizer_passes_voiceprint_switch():
     off = build_diarizer(Settings(pyannote_api_key="k"))
     assert on.voiceprints_enabled is True
     assert off.voiceprints_enabled is False
+
+
+def test_relabel_session_passes_piece_lengths_to_concat(tmp_path):
+    concat_calls = []
+    client = FakeClient(output=LIVE_OUTPUT)
+    diarizer = make(tmp_path, client, concat=fake_concat([45.0, 42.0], concat_calls))
+    pieces = [
+        {"path": tmp_path / "chunk_000.webm", "skip": 0.0, "start": 0.0, "length": 45.0},
+        {"path": tmp_path / "chunk_001.webm", "skip": 10.0, "start": 45.0},
+    ]
+    diarizer.relabel_session(LIVE_TRANSCRIPT, pieces, [])
+    (sent, _), = concat_calls
+    assert sent == [(tmp_path / "chunk_000.webm", 0.0, 45.0), (tmp_path / "chunk_001.webm", 10.0)]

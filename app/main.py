@@ -1718,6 +1718,11 @@ def create_app(
         # 本段的錄音序號：回應掉了而重送同一段時，後端靠它認出來不再轉一次，
         # 晚到的段也靠它排回錄音順序
         seq: Optional[int] = Form(None),
+        # 停頓切段的前端會給：本段負責的範圍（整場秒數）與 own_end 是否硬切。
+        # 每段前後都多錄一點，行首時間落在範圍內的行才歸這段（segments.assemble）
+        own_start: Optional[float] = Form(None),
+        own_end: Optional[float] = Form(None),
+        forced: bool = Form(False),
     ):
         limit("live_chunk")
         suffix = Path(file.filename or "chunk.webm").suffix or ".webm"
@@ -1732,6 +1737,9 @@ def create_app(
                 user=current_user(),
                 overlap_seconds=overlap,
                 seq=seq,
+                own_start=own_start,
+                own_end=own_end,
+                forced=forced,
             )
         except SessionNotFound as exc:
             raise HTTPException(status_code=404, detail=str(exc))

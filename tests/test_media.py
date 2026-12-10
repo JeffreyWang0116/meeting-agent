@@ -244,3 +244,20 @@ def test_concat_for_diarization_needs_every_piece_duration(monkeypatch, tmp_path
     monkeypatch.setattr(media, "audio_duration", lambda p: None)
     with pytest.raises(media.MediaError):
         media.concat_for_diarization([(tmp_path / "c0.webm", 0.0)], tmp_path / "s.ogg")
+
+
+def test_concat_for_diarization_trims_each_piece_to_its_length(monkeypatch, tmp_path):
+    """前一段多錄的尾巴不能進串接檔，否則同一段聲音出現兩次、時間軸錯位。"""
+    commands = []
+
+    def fake_run(cmd, **kwargs):
+        commands.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(media.subprocess, "run", fake_run)
+    monkeypatch.setattr(media, "audio_duration", lambda p: 47.5)
+    a, b = tmp_path / "chunk_000.webm", tmp_path / "chunk_001.webm"
+    media.concat_for_diarization([(a, 0.0, 47.5), (b, 10.3)], tmp_path / "s.ogg")
+    first, second, _ = commands
+    assert first[first.index("-t") + 1] == "47.500"
+    assert "-t" not in second

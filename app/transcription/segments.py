@@ -441,3 +441,72 @@ def shift_timestamps(text: str, offset_seconds: float | None) -> str:
     if not any_marker and offset_seconds is not None and lines:
         lines[0] = f"[{format_time(offset_seconds)}] {lines[0]}"
     return "\n".join(lines)
+
+
+# ---- 分段的歸屬規則與接縫 ----
+# 每段錄音都比它「負責」的範圍前後多錄一些：前導讓模型聽得到前一位講者，尾巴
+# 讓切點前開始的句子講得完。相鄰兩段的負責範圍首尾相接，一行歸給「行首時間落在
+# 負責範圍內」的那一段。設計見 docs/plans/2026-12-10-pause-aware-segmentation.md
+
+# 兩次轉錄對同一句標的時間可能差這麼多秒（Gemini 時間戳只到秒）
+SEAM_TOLERANCE_SECONDS = 1.0
+
+
+def own_lines(text: str, own_start: float | None, own_end: float | None) -> str:
+    """只留行首時間落在 [own_start, own_end) 的行；None 代表那一側不設限。
+
+    沒有時間戳的續行跟著它上面那一行走；整段開頭就沒有時間戳的行一律保留
+    （無從判斷，寧可留著）。
+    """
+    kept, keep = [], True
+    for line in text.split("\n"):
+        m = TIME_PREFIX_RE.match(line)
+        if m:
+            t = parse_time_label(m.group(1))
+            keep = (own_start is None or t >= own_start) and (own_end is None or t < own_end)
+        if keep:
+            kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def _last_timed_line(text: str) -> tuple[int, int] | None:
+    """(該行在 split 後的位置, 行首秒數)；沒有任何時間戳回 None。"""
+    lines = text.split("\n")
+    for index in range(len(lines) - 1, -1, -1):
+        m = TIME_PREFIX_RE.match(lines[index])
+        if m:
+            return index, parse_time_label(m.group(1))
+    return None
+
+
+def assemble(pieces: list[dict]) -> str:
+    """把依錄音順序排好的各段組成整場逐字稿。
+
+    piece：{"text": 已平移成整場時間、還沒去重的轉錄（None＝辨識中）,
+            "audio_start": 這段錄音在整場的起點, "own_start", "own_end": 負責範圍,
+            "forced": own_end 這個切點是不是找不到停頓、硬切的}
+
+    強制切段可能切在一句話中間：前一段只聽到切點加尾巴，句子被截斷；下一段早在
+    切點前就開錄了，通常聽到整句。所以前一段的最後一行若在下一段開錄之後才開始，
+    改用下一段的版本。在停頓處切的不做這件事——不會有句子跨過停頓。
+    """
+    owned: list[str] = []
+    lowered: dict[int, float] = {}  # 下一段的 own_start 因接縫往前挪到哪裡
+    for index, piece in enumerate(pieces):
+        text = piece.get("text") or ""
+        if not text.strip():
+            owned.append("")
+            continue
+        start = lowered.get(index, piece.get("own_start"))
+        kept = own_lines(text, start, piece.get("own_end"))
+        nxt = pieces[index + 1] if index + 1 < len(pieces) else None
+        if piece.get("forced") and nxt and (nxt.get("text") or "").strip():
+            last = _last_timed_line(kept)
+            audio_start = nxt.get("audio_start")
+            if last and audio_start is not None and (
+                last[1] >= audio_start + SEAM_TOLERANCE_SECONDS
+            ):
+                kept = "\n".join(kept.split("\n")[: last[0]]).strip()
+                lowered[index + 1] = last[1] - SEAM_TOLERANCE_SECONDS
+        owned.append(kept)
+    return "\n".join(t for t in owned if t)

@@ -76,7 +76,8 @@ class Diarizer:
     ) -> tuple[str, dict[str, str]]:
         """即時聆聽結束時整場重標，回傳 (重標後逐字稿, {講者代號: 姓名})。
 
-        pieces：[{"path": 錄音段, "skip": 開頭略過秒數, "start": 保留部分在整場的起點}]
+        pieces：[{"path": 錄音段, "skip": 開頭略過秒數, "start": 保留部分在整場的起點,
+                  "length": 保留多長（選填，沒有就取到結尾）}]
         enrollments：[{"name", "path"}] 會前錄的聲音樣本；有的話建 voiceprint 並比對。
 
         失敗直接丟出：由 LiveSessionManager 決定退回 Gemini 的代號與聲紋比對。
@@ -85,7 +86,12 @@ class Diarizer:
         temporary = [session_audio]
         try:
             durations = self._concat(
-                [(p["path"], p["skip"]) for p in pieces], session_audio
+                [
+                    (p["path"], p["skip"], p["length"]) if "length" in p
+                    else (p["path"], p["skip"])
+                    for p in pieces
+                ],
+                session_audio,
             )
             placements, cursor = [], 0.0
             for piece, length in zip(pieces, durations):

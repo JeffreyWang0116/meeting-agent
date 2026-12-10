@@ -990,3 +990,66 @@ def test_diarize_pieces_follow_recording_order(tmp_path):
 
     (_, pieces, _), = diarizer.calls
     assert [p["start"] for p in pieces] == [0.0, 45.0, 90.0]
+
+
+# ---- 停頓切段：負責範圍（own_start / own_end）與接縫 ----
+
+def test_sentence_spanning_forced_cut_is_not_lost(tmp_path):
+    """一句話從 50 秒講到 58 秒，強制切段在 55 秒：整句都要留下。"""
+    tr = FakeTranscriber([
+        "[0:30] 講者A：先講結論\n[0:50] 講者A：我們下週三前",
+        # 第二段從 37 秒開錄（時間相對於本段開頭）
+        "[0:13] 講者A：我們下週三前把報告交出去\n[0:25] 講者B：好，收到",
+    ])
+    mgr = LiveSessionManager(tr, tmp_path)
+    sid = mgr.start()
+    mgr.add_chunk(sid, b"a", offset_seconds=0, own_end=55, forced=True, seq=0)
+    r = mgr.add_chunk(sid, b"b", offset_seconds=37, own_start=55, seq=1)
+    assert r["transcript"] == (
+        "[0:30] 講者A：先講結論\n[0:50] 講者A：我們下週三前把報告交出去\n[1:02] 講者B：好，收到"
+    )
+
+
+def test_tail_lines_belong_to_the_next_chunk(tmp_path):
+    tr = FakeTranscriber([
+        "[0:40] 講者A：先講結論\n[0:48] 講者B：好",
+        "[0:03] 講者A：先講結論\n[0:11] 講者B：好\n[0:33] 講者B：收到",
+    ])
+    mgr = LiveSessionManager(tr, tmp_path)
+    sid = mgr.start()
+    first = mgr.add_chunk(sid, b"a", offset_seconds=0, own_end=47.1, seq=0)
+    assert first["text"] == "[0:40] 講者A：先講結論"  # 尾巴裡的「好」交給下一段
+    r = mgr.add_chunk(sid, b"b", offset_seconds=37, own_start=47.1, seq=1)
+    assert r["text"] == "[0:48] 講者B：好\n[1:10] 講者B：收到"
+    assert r["transcript"] == "[0:40] 講者A：先講結論\n[0:48] 講者B：好\n[1:10] 講者B：收到"
+
+
+def test_late_previous_chunk_assembles_the_same_transcript(tmp_path):
+    """前一段重送晚到：組出來的逐字稿與照順序到達時相同。"""
+    tr = FakeTranscriber([
+        "[0:13] 講者A：我們下週三前把報告交出去\n[0:25] 講者B：好，收到",
+        "[0:30] 講者A：先講結論\n[0:50] 講者A：我們下週三前",
+    ])
+    mgr = LiveSessionManager(tr, tmp_path)
+    sid = mgr.start()
+    mgr.add_chunk(sid, b"b", offset_seconds=37, own_start=55, seq=1)
+    r = mgr.add_chunk(sid, b"a", offset_seconds=0, own_end=55, forced=True, seq=0)
+    assert r["transcript"] == (
+        "[0:30] 講者A：先講結論\n[0:50] 講者A：我們下週三前把報告交出去\n[1:02] 講者B：好，收到"
+    )
+
+
+def test_diarize_session_uses_owned_ranges(tmp_path):
+    diarizer = FakeLiveDiarizer()
+    mgr = _diarized_mgr(tmp_path, ["[0:01] 講者A：一", "[0:15] 講者A：二"], diarizer)
+    sid = mgr.start()
+    mgr.add_chunk(sid, b"a", suffix=".webm", offset_seconds=0, own_end=47.5, seq=0)
+    mgr.add_chunk(sid, b"b", suffix=".webm", offset_seconds=37.2, own_start=47.5, seq=1)
+
+    mgr.diarize_session(sid)
+
+    (_, pieces, _), = diarizer.calls
+    assert pieces == [
+        {"path": tmp_path / sid / "chunk_000.webm", "skip": 0.0, "start": 0.0, "length": 47.5},
+        {"path": tmp_path / sid / "chunk_001.webm", "skip": pytest.approx(10.3), "start": 47.5},
+    ]

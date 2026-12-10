@@ -31,9 +31,10 @@ from app.glossary import terms_hint_line
 from app.stores.base import DEFAULT_USER
 from app.transcription.segments import (
     TIME_PREFIX_RE,
+    assemble,
     chunk_hint,
     collect_speakers,
-    drop_lines_before,
+    own_lines,
     pick_evidence_chunks,
     shift_timestamps,
     speaker_of,
@@ -54,7 +55,10 @@ class SessionNotFound(KeyError):
 class LiveSession:
     id: str
     dir: Path
-    parts: list[str | None] = field(default_factory=list)  # 依 index 定位，None＝辨識中
+    # 依 index 定位，None＝辨識中。存的是平移成整場時間、還沒去重的轉錄：哪些行
+    # 歸這段要看相鄰段（接縫），所以一律在讀取時用 assemble 重算，段落晚到、
+    # 重送、亂序都算得出同一份逐字稿
+    parts: list[str | None] = field(default_factory=list)
     chunk_count: int = 0
     closed: bool = False
     speakers: list[str] = field(default_factory=list)  # 已出現的講者標籤（依出場序）
@@ -71,9 +75,9 @@ class LiveSession:
     voice_result: dict[str, str] = field(default_factory=dict)
     voice_attempts: int = 0  # 已完成幾次比對（提早比對只做一次）
     voice_matching: bool = False  # 背景比對進行中
-    # index → (前端回報的整場 offset, 與前一段重疊秒數)。pyannote 整場重標時
-    # 靠它把串接檔上的時間換回整場時間
-    timing: dict[int, tuple[float | None, float]] = field(default_factory=dict)
+    # index → {"offset": 錄音在整場的起點, "own_start"/"own_end": 這段負責的範圍,
+    # "forced": own_end 是不是硬切的}。組逐字稿與 pyannote 整場重標都靠它
+    timing: dict[int, dict] = field(default_factory=dict)
     # pyannote 重標後的逐字稿。有值就代表代號已換成 pyannote 那套：finish() 回傳它、
     # 「重試分析」沿用它，不再重打 API（音檔在 finish 後就刪了）
     diarized_transcript: str | None = None
@@ -92,6 +96,23 @@ class LiveSession:
 
     def ordered_parts(self) -> list[str | None]:
         return [self.parts[i] for i in self.recording_order()]
+
+    def owned_text(self, index: int) -> str:
+        """這一段自己負責的那些行（不含接縫調整），回給前端當這段的字幕。"""
+        t = self.timing.get(index, {})
+        return own_lines(self.parts[index] or "", t.get("own_start"), t.get("own_end"))
+
+    def assembled(self) -> str:
+        return assemble([
+            {
+                "text": self.parts[i],
+                "audio_start": self.timing.get(i, {}).get("offset"),
+                "own_start": self.timing.get(i, {}).get("own_start"),
+                "own_end": self.timing.get(i, {}).get("own_end"),
+                "forced": self.timing.get(i, {}).get("forced", False),
+            }
+            for i in self.recording_order()
+        ])
 
 
 class LiveSessionManager:
@@ -188,12 +209,20 @@ class LiveSessionManager:
         user: str = DEFAULT_USER,
         overlap_seconds: float | None = None,
         seq: int | None = None,
+        own_start: float | None = None,
+        own_end: float | None = None,
+        forced: bool = False,
     ) -> dict:
         """收下一段音訊並轉錄。
 
         overlap_seconds：本段開頭與前一段重疊了幾秒。前端刻意讓兩個錄音器
         重疊一小段，一句話才不會被硬切點剁成兩半；重疊處會被轉錄兩次，
         這裡依絕對時間濾掉重複的行。
+
+        own_start / own_end：這段負責的範圍（整場秒數）。前端在停頓處切段，每段
+        前後都多錄一點：行首時間落在範圍內的行才歸這段（見 segments.assemble）。
+        舊版前端只給 overlap，等同 own_start＝offset＋overlap、沒有 own_end。
+        forced：own_end 這個切點是找不到停頓、硬切的。
 
         seq：這段在錄音中的序號。同一個 seq 已經收過（轉好或還在轉）就不再轉，
         回傳目前的狀態——前端只有在沒收到回應時才會重送。
@@ -206,9 +235,9 @@ class LiveSessionManager:
             session.last_active = self._now()  # 長會議不能被自己的 TTL 清掉
             if seq is not None and seq in session.seq_index:
                 return {
-                    "text": session.parts[session.seq_index[seq]] or "",
+                    "text": session.owned_text(session.seq_index[seq]),
                     "translation": None,
-                    "transcript": _join(session.ordered_parts()),
+                    "transcript": session.assembled(),
                     "names": dict(session.voice_result),
                 }
             index = session.chunk_count
@@ -224,7 +253,14 @@ class LiveSessionManager:
         with self._lock:
             # 聲紋比對要回頭取這段音檔，副檔名依上傳而異，記下來才找得到
             session.chunk_paths[index] = chunk_path
-            session.timing[index] = (offset_seconds, float(overlap_seconds or 0.0))
+            if own_start is None and overlap_seconds and offset_seconds is not None:
+                own_start = float(offset_seconds) + float(overlap_seconds)
+            session.timing[index] = {
+                "offset": None if offset_seconds is None else float(offset_seconds),
+                "own_start": None if own_start is None else float(own_start),
+                "own_end": None if own_end is None else float(own_end),
+                "forced": bool(forced),
+            }
 
         try:
             text = self._transcribe(chunk_path, hint, session.user).strip()
@@ -240,18 +276,14 @@ class LiveSessionManager:
             raise
         if text:
             text = shift_timestamps(text, offset_seconds)
-            # 重疊的那幾秒前一段已經轉過，依絕對時間濾掉，逐字稿才不會出現
-            # 兩句一模一樣的話（用字不會完全相同，但時間軸是同一條）
-            if overlap_seconds and offset_seconds is not None:
-                text = drop_lines_before(
-                    text, float(offset_seconds) + float(overlap_seconds)
-                ).strip()
 
         with self._lock:
             session.parts[index] = text
             if text:
                 collect_speakers(text, session.speakers)
-            transcript = _join(session.ordered_parts())
+            transcript = session.assembled()
+            # 重疊處（前導、尾巴）相鄰段也轉過，這段的字幕只放自己負責的行
+            text = session.owned_text(index)
             start_match = self._should_early_match_locked(session)
             if start_match:
                 session.voice_matching = True
@@ -344,7 +376,7 @@ class LiveSessionManager:
     def transcript(self, session_id: str, user: str = DEFAULT_USER) -> str:
         with self._lock:
             self._prune_locked()
-            return _join(self._get_locked(session_id, user).ordered_parts())
+            return self._get_locked(session_id, user).assembled()
 
     def _get_locked(self, session_id: str, user: str = DEFAULT_USER) -> LiveSession:
         session = self._sessions.get(session_id)
@@ -462,7 +494,7 @@ class LiveSessionManager:
 
     def _diarize_once(self, session: LiveSession) -> dict[str, str] | None:
         with self._lock:
-            transcript = _join(session.ordered_parts())
+            transcript = session.assembled()
             timing = dict(session.timing)
             paths = dict(session.chunk_paths)
             order = session.recording_order()
@@ -471,17 +503,20 @@ class LiveSessionManager:
             return None
         pieces = []
         for index in (i for i in order if i in paths):
-            offset, overlap = timing.get(index, (None, 0.0))
+            t = timing.get(index, {})
+            offset = t.get("offset")
             # 沒 offset＝舊版前端，逐字稿的時間戳已經被剝掉，分群結果對不回任何一行
             if offset is None:
                 return None
             if not paths[index].exists():
                 continue  # 上傳失敗沒落地的段：少一段聲音，其餘時間照樣對得上
-            pieces.append({
-                "path": paths[index],
-                "skip": overlap,  # 重疊的那幾秒前一段已經有了
-                "start": float(offset) + overlap,
-            })
+            # 每段只取自己負責的那一截：前導是前一段的，尾巴是下一段的，
+            # 多串一次同一段聲音，講者時間軸就整條錯位
+            start = t["own_start"] if t.get("own_start") is not None else offset
+            piece = {"path": paths[index], "skip": start - offset, "start": start}
+            if t.get("own_end") is not None:
+                piece["length"] = t["own_end"] - start
+            pieces.append(piece)
         if not pieces:
             return None
         enrollments = [e for e in enrollments if Path(e["path"]).exists()]
@@ -546,7 +581,7 @@ class LiveSessionManager:
             transcript = (
                 session.diarized_transcript
                 if session.diarized_transcript is not None
-                else _join(session.ordered_parts())
+                else session.assembled()
             )
         # 錄音段與聲音樣本都不再需要，刪掉整個 session 目錄釋放磁碟（雲端暫時性
         # 磁碟很小）。聲紋是生物特徵資料，不落地保存也省掉一整類隱私問題
@@ -608,7 +643,3 @@ def _merge_mappings(cached: dict[str, str], fresh: dict[str, str]) -> dict[str, 
             del merged[label]  # 舊的那筆讓位給新的
     return merged
 
-
-def _join(parts: list[str | None]) -> str:
-    """依 index 順序串接已完成的段落，跳過尚未辨識完（None）與空白段。"""
-    return "\n".join(p for p in parts if p)

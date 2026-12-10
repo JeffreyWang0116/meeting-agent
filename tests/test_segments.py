@@ -584,3 +584,70 @@ def test_english_words_keep_a_space_when_joined():
 def test_lines_without_timestamps_are_left_alone():
     text = "講者A：貼上的逐字稿\n講者A：沒有時間戳"
     assert merge_fragments(text) == text
+
+
+# ---- assemble：分段的歸屬規則與接縫 ----
+from app.transcription.segments import assemble, own_lines  # noqa: E402
+
+
+def _piece(text, audio_start, own_start=None, own_end=None, forced=False):
+    return {"text": text, "audio_start": audio_start, "own_start": own_start,
+            "own_end": own_end, "forced": forced}
+
+
+def test_own_lines_keeps_only_lines_starting_inside_the_owned_range():
+    text = "[0:40] 講者A：前一段的\n[0:46] 講者B：尾巴裡的新句子\n續行"
+    assert own_lines(text, None, 45) == "[0:40] 講者A：前一段的"
+    assert own_lines(text, 45, None) == "[0:46] 講者B：尾巴裡的新句子\n續行"
+
+
+def test_sentence_after_pause_cut_appears_once_in_next_piece():
+    """前一段多錄的尾巴裡出現的新句子，交給下一段，只出現一次。"""
+    pieces = [
+        _piece("[0:40] 講者A：先講結論\n[0:48] 講者B：好", 0, None, 47.1),
+        _piece("[0:40] 講者A：先講結論\n[0:48] 講者B：好\n[1:10] 講者B：收到", 37, 47.1, None),
+    ]
+    assert assemble(pieces) == "[0:40] 講者A：先講結論\n[0:48] 講者B：好\n[1:10] 講者B：收到"
+
+
+def test_sentence_spanning_forced_cut_is_kept_whole():
+    """強制切段切在一句話中間：用下一段聽到的完整版本，不再掉後半句。"""
+    pieces = [
+        _piece("[0:30] 講者A：先講結論\n[0:50] 講者A：我們下週三前", 0, None, 55, forced=True),
+        _piece("[0:50] 講者A：我們下週三前把報告交出去\n[1:02] 講者B：好，收到", 37, 55, None),
+    ]
+    assert assemble(pieces) == (
+        "[0:30] 講者A：先講結論\n[0:50] 講者A：我們下週三前把報告交出去\n[1:02] 講者B：好，收到"
+    )
+
+
+def test_pause_cut_does_not_move_lines_across_the_seam():
+    pieces = [
+        _piece("[0:30] 講者A：甲\n[0:45] 講者A：乙", 0, None, 47),
+        _piece("[0:45] 講者A：乙（重複聽到）\n[0:50] 講者B：丙", 37, 47, None),
+    ]
+    assert assemble(pieces) == "[0:30] 講者A：甲\n[0:45] 講者A：乙\n[0:50] 講者B：丙"
+
+
+def test_forced_seam_keeps_previous_line_when_next_did_not_hear_its_start():
+    """那句話在下一段開錄之前就開始了：下一段沒有完整版本，維持前一段的。"""
+    pieces = [
+        _piece("[0:36] 講者A：很長的一句", 0, None, 55, forced=True),
+        _piece("[0:37] 講者A：一句的後半\n[1:00] 講者B：好", 37, 55, None),
+    ]
+    assert assemble(pieces) == "[0:36] 講者A：很長的一句\n[1:00] 講者B：好"
+
+
+def test_assemble_skips_pending_and_empty_pieces():
+    pieces = [_piece("[0:01] 講者A：一", 0, None, 10), _piece(None, 7, 10, 20),
+              _piece("", 17, 20, None)]
+    assert assemble(pieces) == "[0:01] 講者A：一"
+
+
+def test_assemble_legacy_overlap_only_matches_old_behaviour():
+    """舊版前端只送 overlap：own_start＝offset+overlap、沒有 own_end。"""
+    pieces = [
+        _piece("[0:00] 講者A：大家好", 0, None, None),
+        _piece("[0:42] 講者A：大家好\n[0:47] 講者A：今天要談排程", 42, 45, None),
+    ]
+    assert assemble(pieces) == "[0:00] 講者A：大家好\n[0:47] 講者A：今天要談排程"

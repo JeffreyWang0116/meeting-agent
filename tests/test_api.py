@@ -1120,6 +1120,22 @@ def test_live_chunk_drops_the_overlapping_seconds(tmp_path):
     assert body["transcript"].count("大家好") == 1
 
 
+def test_live_chunk_accepts_owned_range_from_pause_aware_frontend(tmp_path):
+    """停頓切段：每段前後都多錄一點，一行只歸行首時間落在負責範圍內的那一段。"""
+    tr = LabelledTranscriber([
+        "[0:30] 講者A：先講結論\n[0:50] 講者A：我們下週三前",
+        "[0:13] 講者A：我們下週三前把報告交出去\n[0:25] 講者B：好，收到",
+    ])
+    c = _live_app(tmp_path, tr)
+    sid = c.post("/api/live/start").json()["session_id"]
+    _chunk(c, sid, offset="0", own_end="55", forced="1", seq="0")
+    body = _chunk(c, sid, offset="37", own_start="55", seq="1").json()
+
+    assert body["transcript"] == (
+        "[0:30] 講者A：先講結論\n[0:50] 講者A：我們下週三前把報告交出去\n[1:02] 講者B：好，收到"
+    )
+
+
 def test_live_chunk_resent_with_same_seq_is_not_duplicated(tmp_path):
     """回應在網路上掉了、前端重送同一段：逐字稿不能多出一份。"""
     tr = LabelledTranscriber(["[0:01] 講者A：大家好", "[0:01] 講者A：大家好（重轉）"])

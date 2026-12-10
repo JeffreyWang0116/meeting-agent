@@ -112,12 +112,13 @@ def encode_for_diarization(
 
 
 def concat_for_diarization(
-    pieces: list[tuple[str | Path, float]], output_path: str | Path
+    pieces: list[tuple], output_path: str | Path
 ) -> list[float]:
     """即時聆聽：把各段錄音串成一份 Opus 給講者分離，回傳每段實際用了幾秒。
 
-    pieces：[(錄音段, 開頭要略過的秒數)]。前端讓相鄰兩段重疊幾秒，那幾秒前一段
-    已經有了，不略過的話同一段聲音會出現兩次、講者時間軸整條錯位。
+    pieces：[(錄音段, 開頭要略過的秒數[, 取多長])]。相鄰兩段的錄音前後重疊（前導、
+    尾巴），每段只取自己負責的那一截；多串一次同一段聲音，講者時間軸整條錯位。
+    沒給長度就取到結尾。
 
     長度量的是轉出來的 wav 而不是原檔：MediaRecorder 錄的 webm 常沒有長度資訊。
     呼叫端靠這些長度把分群結果的時間換回整場時間，所以任何一段量不到就放棄。
@@ -130,12 +131,15 @@ def concat_for_diarization(
     list_file = work_dir / f"{output_path.stem}_concat.txt"
     try:
         durations: list[float] = []
-        for index, (source, skip) in enumerate(pieces):
+        for index, (source, skip, *rest) in enumerate(pieces):
+            length = rest[0] if rest else None
             wav = work_dir / f"piece_{index:03d}.wav"
             wavs.append(wav)
             cmd = [ffmpeg, "-y"]
             if skip:
                 cmd += ["-ss", f"{skip:.3f}"]
+            if length is not None:
+                cmd += ["-t", f"{length:.3f}"]
             cmd += ["-i", str(source), "-vn", "-ac", "1", "-ar", "16000",
                     "-c:a", "pcm_s16le", str(wav)]
             proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
