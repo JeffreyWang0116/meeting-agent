@@ -9,6 +9,7 @@ import { showAppNotification } from "./notify.js";
 import { createEta, formatElapsed, formatEta } from "./progress.js";
 import { refreshQuota } from "./settings.js";
 import { PLATFORM, chunkSeconds, correctTypos, meetingTerms, micConstraints, micDeviceId, populateMicDevices, populateSysSources, selectedFeatures, sysSourceValue, wantSystemAudio } from "./setup.js";
+import { createSegmenter, segmentWindow } from "./segmenter.js";
 import { chatHtml, renderChat } from "./transcript.js";
 
 /* ==================================================================
@@ -275,7 +276,7 @@ async function pollMediaJob(job_id, options) {
 // liveSysStream 保留原始來源，結束時要各自關掉裝置；liveMixCtx 是負責混音的 AudioContext。
 let liveStream = null, liveRecorder = null, liveSessionId = null;
 let liveMicStream = null, liveSysStream = null, liveMixCtx = null;
-let liveRecording = false, liveSegTimer = null, uploadsInFlight = 0, liveStartTime = null, liveTickTimer = null;
+let liveRecording = false, uploadsInFlight = 0, liveStartTime = null, liveTickTimer = null;
 // 目前在錄的錄音器。相鄰兩段刻意重疊幾秒，所以重疊期間會同時有兩個
 let liveRecorders = [];
 let liveSegIndex = 0, liveSentCount = 0, liveWakeLock = null, liveStarting = false;
@@ -514,7 +515,7 @@ function liveTick() {
   const s = Math.floor((Date.now() - liveStartTime) / 1000);
   const clock = `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
   const pending = uploadsInFlight > 0 ? `，${uploadsInFlight} 段辨識中…` : "";
-  const sent = liveSentCount > 0 ? `已送出 ${liveSentCount} 段${pending}` : `第一段約 ${Math.min(12, chunkSeconds)} 秒後送出`;
+  const sent = liveSentCount > 0 ? `已送出 ${liveSentCount} 段${pending}` : `第一段約 15 秒內送出`;
   $("liveStatus").innerHTML = `<span class="rec-dot"></span>聆聽中 ${clock}（${sent}）`;
   if (!$("liveStage").hidden) {
     $("stageTime").textContent = clock;
@@ -645,24 +646,27 @@ function noteRecognisedNames(names) {
   showNotice(`已用預錄的聲音樣本認出：${fresh.join("、")}。結束分析時會把逐字稿的講者代號換成姓名。`);
 }
 
-async function postLiveChunk(blob, offsetSeconds, overlapSeconds, seq) {
+async function postLiveChunk(blob, meta) {
   const ext = blob.type.includes("mp4") ? ".mp4" : ".webm";
   const form = new FormData();
   form.append("file", blob, "chunk" + ext);
-  // 本段在整場會議中的開始秒數：後端把段內相對時間戳平移成整場時間
-  if (offsetSeconds != null) form.append("offset", offsetSeconds);
-  // 本段開頭與前一段重疊了幾秒，後端據此濾掉被轉錄兩次的那幾行
-  if (overlapSeconds) form.append("overlap", overlapSeconds);
+  // 本段錄音在整場會議中的開始秒數：後端把段內相對時間戳平移成整場時間
+  form.append("offset", meta.offset);
+  // 本段負責的範圍：每段前後都多錄一點（前導、尾巴），行首時間落在範圍內的行
+  // 才歸這段；forced＝切點找不到停頓、可能切在句子中間（見 segments.assemble）
+  if (meta.ownStart != null) form.append("own_start", meta.ownStart);
+  if (meta.ownEnd != null) form.append("own_end", meta.ownEnd);
+  if (meta.forced) form.append("forced", "true");
   // 錄音序號：回應在網路上掉了而重送時，後端靠它認出同一段、不再轉一次；
   // 結束時才補送成功的段也靠它排回原本的位置，而不是接在逐字稿最後
-  form.append("seq", seq);
+  form.append("seq", meta.seq);
   const r = await api.liveChunk(liveSessionId, form);
   if (r.transcript) liveTranscriptText = r.transcript;
   if (r.text) appendCaption(r.text, r.translation);
   noteRecognisedNames(r.names);
 }
 
-async function uploadLiveChunk(blob, offsetSeconds, overlapSeconds, seq) {
+async function uploadLiveChunk(blob, meta) {
   // uploadsInFlight 要涵蓋整個重試過程：結束會議時會等它歸零才送出分析，
   // 不然重試中的那一段就趕不上，等於還是掉了
   uploadsInFlight++;
@@ -670,13 +674,13 @@ async function uploadLiveChunk(blob, offsetSeconds, overlapSeconds, seq) {
   try {
     for (let attempt = 0; ; attempt++) {
       try {
-        await postLiveChunk(blob, offsetSeconds, overlapSeconds, seq);
+        await postLiveChunk(blob, meta);
         return;
       } catch (e) {
         if (attempt >= RETRY_DELAYS_MS.length || !worthRetrying(e)) {
           // 還沒放棄：排進佇列，結束會議前會再試一輪
           if (pendingChunks.length < MAX_PENDING_CHUNKS) {
-            pendingChunks.push({ blob, offsetSeconds, overlapSeconds, seq });
+            pendingChunks.push({ blob, meta });
           } else {
             droppedChunks++;
           }
@@ -697,28 +701,112 @@ async function flushPendingChunks() {
   pendingChunks = [];
   const stillFailed = [];
   for (const c of queue) {
-    try { await postLiveChunk(c.blob, c.offsetSeconds, c.overlapSeconds, c.seq); }
+    try { await postLiveChunk(c.blob, c.meta); }
     catch (e) { stillFailed.push(c); }
   }
   return stillFailed.length + droppedChunks;
 }
 
-// 相鄰兩段刻意重疊幾秒：下一段的錄音器提早這麼久開始錄，一句話才不會被
-// 硬切點剁成兩半（stop 與 start 之間還有幾十毫秒是真的沒錄到）。重疊那幾秒
-// 會被轉錄兩次，後端依絕對時間濾掉（見 /api/live/{id}/chunk 的 overlap）。
-// 模型也因此聽得到前一段的聲音，跨段沿用同一組講者標籤才有依據。
-const LIVE_OVERLAP_SECONDS = 3;
+// ---- 停頓切段 ----
+// 每段不在固定秒數硬切，而是在說話的停頓處切（js/segmenter.js），一句話才不會
+// 被切成兩半；一直有人講話時到上限照樣切，畫面不會一直不更新。
+// 下一段的錄音器在開始找停頓前 3 秒就先開錄（前導），切點之後本段再多錄
+// LIVE_TAIL_SECONDS（尾巴）：切點附近的話兩段都聽得到，後端依負責範圍決定
+// 每一行歸誰，模型也因此聽得到前一段的聲音，跨段沿用同一組講者標籤才有依據。
+const LIVE_TAIL_SECONDS = 2;
 // 同一份串流同時掛兩個 MediaRecorder，絕大多數瀏覽器沒問題，但不是規格保證。
 // 真的不行時要能退回「停了才開下一段」的老路——重疊只是加分，賠掉整段錄音
 // 就本末倒置了。偵測到一次失敗就整場不再重疊
 let overlapWorks = true;
+let segmenter = null, segMeterCtx = null, segMeterTimer = null;
+
+const liveNow = () => (Date.now() - liveStartTime) / 1000;
+const round3 = x => Math.round(x * 1000) / 1000;
+
+// 音量量測放在 AudioWorklet（音訊執行緒）：分頁切到背景時計時器會被節流，
+// 停頓就量不到了。量不起來（沒有 AudioWorklet、AudioContext 被擋）也沒關係，
+// 每半秒的 tick 會照時間提早開錄與硬切，只是少了「在停頓處切」
+async function startSegmenter() {
+  segmenter = createSegmenter();
+  segMeterTimer = setInterval(() => onSegmentEvents(segmenter.tick(liveNow())), 500);
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx || !liveStream) return;
+  try {
+    const ctx = new Ctx();
+    segMeterCtx = ctx;
+    if (!ctx.audioWorklet) return;
+    await ctx.audioWorklet.addModule("/static/level-worklet.js");
+    if (segMeterCtx !== ctx) return;  // 等模組載入時聆聽已經結束
+    const node = new AudioWorkletNode(ctx, "level-meter");
+    node.port.onmessage = e => {
+      if (segmenter) onSegmentEvents(segmenter.feed(liveNow(), e.data));
+    };
+    // 不接到輸出，瀏覽器可能根本不跑這個節點；接一個音量 0 的 gain 再到輸出，
+    // 才不會把麥克風擴音出來造成回授
+    const mute = ctx.createGain();
+    mute.gain.value = 0;
+    ctx.createMediaStreamSource(liveStream).connect(node);
+    node.connect(mute).connect(ctx.destination);
+    if (ctx.state === "suspended") await ctx.resume();
+  } catch (e) {
+    console.log("[live] 量不到音量，改照固定時間切段：", e);
+  }
+}
+
+function stopSegmenter() {
+  clearInterval(segMeterTimer);
+  segMeterTimer = null;
+  if (segMeterCtx) segMeterCtx.close().catch(() => {});
+  segMeterCtx = null;
+  segmenter = null;
+}
+
+// 還沒切的那一段（最早開錄、還沒有 ownEnd 的錄音器）
+const currentSegment = () => liveRecorders.find(r => r.meta.ownEnd === undefined);
+// 已經提早開錄、等著接手的下一段
+const waitingSegment = () =>
+  liveRecorders.find(r => r !== currentSegment() && r.meta.ownStart === undefined && r.state === "recording");
+
+function onSegmentEvents(events) {
+  for (const e of events) {
+    if (e.type === "prestart") {
+      if (overlapWorks && liveRecording) recordSegment(true);
+    } else {
+      cutSegment(e.at, e.forced);
+    }
+  }
+  // 尾巴錄完就停；停的時機靠音量回報與 tick 推進，不另開計時器
+  const now = liveNow();
+  for (const r of liveRecorders.slice()) {
+    if (r.meta.stopAt != null && now >= r.meta.stopAt && r.state !== "inactive") r.stop();
+  }
+}
+
+function cutSegment(at, forced) {
+  const cur = currentSegment();
+  if (!cur) return;
+  const next = waitingSegment();
+  if (next) {
+    cur.meta.ownEnd = round3(at);
+    cur.meta.forced = forced;
+    cur.meta.stopAt = at + LIVE_TAIL_SECONDS;
+    next.meta.ownStart = round3(at);
+    if (segmenter) segmenter.begin(at, segmentWindow(chunkSeconds, false));
+  } else {
+    // 下一顆沒開起來（不支援重疊）：現在就停，由 onstop 開下一段。沒有人接手
+    // 尾巴，所以這段收下錄到的全部（不設 ownEnd 範圍）
+    cur.meta.ownEnd = null;
+    cur.meta.stopAt = liveNow();
+  }
+  onSegmentEvents([]);
+}
 
 // 每段用「新的 MediaRecorder」錄，確保每段都有完整檔頭、可獨立解碼。
 // liveStarting 旗標＋「已在錄就不重啟」的檢查，避免 onstop 與 visibilitychange
 // 同時觸發時建立兩個錄音器造成段落重複。
-// scheduled=true 代表這是「重疊計時器」排定的下一段：此時本段仍在錄，
-// 正是預期中的重疊，不可以被「已在錄就不重啟」的守衛擋掉。其餘呼叫者
-// （中斷後補接、切回前景）則維持原本的守衛，避免同一段被錄兩次
+// scheduled=true 代表這是切段器提早開的下一段：此時本段仍在錄，正是預期中的
+// 重疊，不可以被「已在錄就不重啟」的守衛擋掉。其餘呼叫者（第一段、中斷後補接、
+// 切回前景）則維持原本的守衛，避免同一段被錄兩次
 function recordSegment(scheduled) {
   if (!liveRecording || liveStarting) return;
   if (!scheduled && liveRecorders.some(r => r.state === "recording")) return;
@@ -736,28 +824,42 @@ function recordSegment(scheduled) {
     showError("無法開始錄音：" + (e.message || e));
     return;
   }
+  const audioStart = liveNow();
+  // ownStart：undefined＝等切點決定（提早開的下一段）；null＝從開錄就歸這段
+  // （第一段、中斷後補接——前面沒有還在錄的段）
+  recorder.meta = {
+    offset: round3(audioStart),
+    ownStart: scheduled ? undefined : null,
+    ownEnd: undefined,
+    forced: false,
+    stopAt: null,
+    seq: liveSegIndex,  // 錄音序號，見 postLiveChunk
+  };
   liveRecorder = recorder;
   liveRecorders.push(recorder);
-  const segStart = Math.floor((Date.now() - liveStartTime) / 1000);  // 本段在整場中的開始秒數
-  const seq = liveSegIndex;  // 錄音序號，見 postLiveChunk
-  // 只有「重疊計時器排定的下一段」開頭才真的與前一段重疊。第一段沒有前段，
-  // 中斷後補接的那一段也沒有（前一段早就停了）——那兩種情況記成 3 秒的話，
-  // 後端會把開頭三秒當成重複刪掉，那幾句就真的消失了
-  const overlap = scheduled ? LIVE_OVERLAP_SECONDS : 0;
   recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
   recorder.onerror = e => showError("錄音發生錯誤：" + ((e.error && e.error.message) || "未知原因"));
   recorder.onstop = () => {
-    clearTimeout(recorder.stopTimer);
-    clearTimeout(recorder.nextTimer);
     liveRecorders = liveRecorders.filter(r => r !== recorder);
-    // 正常情況下，下一段早在重疊計時器裡就開錄了；這裡是錄音被系統中斷
-    // （來電、切到背景）之後的補接，不然整場會就此靜悄悄地停住
+    const meta = recorder.meta;
+    if (meta.ownEnd === undefined) {
+      // 還沒到切點就停了（系統中斷錄音、按下結束）：已經在等的下一段從這裡接手
+      const next = liveRecorders.find(r => r.meta.ownStart === undefined && r.state === "recording");
+      if (next) {
+        meta.ownEnd = next.meta.ownStart = round3(liveNow());
+        if (segmenter) segmenter.begin(liveNow(), segmentWindow(chunkSeconds, false));
+      } else {
+        meta.ownEnd = null;
+      }
+    }
+    // 正常情況下，下一段早在切段器提早開錄時就開始了；這裡是錄音被系統中斷
+    // （來電、切到背景）或不支援重疊之後的補接，不然整場會就此靜悄悄地停住
     if (liveRecording && !liveRecorders.length) recordSegment();
     const blob = new Blob(chunks, { type: recorder.mimeType });
     if (blob.size > 0) {
-      uploadLiveChunk(blob, segStart, overlap, seq);
-    } else if (overlap) {
-      // 排程開的那一顆錄出空白：同上，之後不再重疊（這一段已經賠掉了）
+      uploadLiveChunk(blob, meta);
+    } else if (scheduled) {
+      // 提早開的那一顆錄出空白：之後不再重疊（這一段已經賠掉了）
       overlapWorks = false;
       console.log("[live] 重疊錄音錄到空白，改回不重疊");
     }
@@ -772,28 +874,19 @@ function recordSegment(scheduled) {
     return;
   }
   liveStarting = false;
-  // 排程開的那一顆沒真的錄起來＝這個瀏覽器不接受兩個錄音器並存。當場收掉它，
-  // 讓前一段的 onstop 照老路接續，否則這 45 秒會整段消失
+  // 提早開的那一顆沒真的錄起來＝這個瀏覽器不接受兩個錄音器並存。當場收掉它，
+  // 讓前一段的 onstop 照老路接續，否則這一段會整段消失
   if (scheduled && recorder.state !== "recording") {
     overlapWorks = false;
     liveRecorders = liveRecorders.filter(r => r !== recorder);
     console.log("[live] 這個瀏覽器不支援重疊錄音，改回不重疊");
     return;
   }
-  // 第一段縮短到 12 秒：讓使用者快速看到第一句逐字稿，確認「真的有在聽」
-  const secs = liveSegIndex === 0 ? Math.min(12, chunkSeconds) : chunkSeconds;
-  liveSegIndex++;
-  // 下一段提早 LIVE_OVERLAP_SECONDS 開錄，與本段重疊。退回不重疊模式時就不排，
-  // 改由本段的 onstop 接續（＝這個功能出現之前的行為）
-  if (overlapWorks) {
-    recorder.nextTimer = setTimeout(
-      () => { if (liveRecording) recordSegment(true); },
-      Math.max(1, secs - LIVE_OVERLAP_SECONDS) * 1000
-    );
+  // 第一段的找停頓範圍縮短（8~15 秒）：讓使用者快速看到第一句逐字稿，確認「真的有在聽」
+  if (!scheduled && segmenter) {
+    segmenter.begin(audioStart, segmentWindow(chunkSeconds, liveSegIndex === 0));
   }
-  recorder.stopTimer = liveSegTimer = setTimeout(() => {
-    if (recorder.state !== "inactive") recorder.stop();
-  }, secs * 1000);
+  liveSegIndex++;
 }
 
 // ---- 預錄聲音辨識人（選用功能）----
@@ -1258,6 +1351,8 @@ $("btnLiveStart").addEventListener("click", async () => {
     `<div class="cap-line" id="liveCaret"><span class="cap-time">[--:--]</span><span class="caret-block"></span></div>`;
   liveTickTimer = setInterval(liveTick, 1000);
   liveTick();
+  overlapWorks = true;
+  startSegmenter();  // 切段器同步建好；音量量測在背景接上，不必等它才開錄
   recordSegment();
   openStage();
 });
@@ -1265,7 +1360,6 @@ $("btnLiveStart").addEventListener("click", async () => {
 $("btnLiveStop").addEventListener("click", async () => {
   clearError();
   liveRecording = false;
-  clearTimeout(liveSegTimer);
   clearInterval(liveTickTimer);
   releaseWakeLock();
   closeStage();
@@ -1276,7 +1370,11 @@ $("btnLiveStop").addEventListener("click", async () => {
 
   // 重疊期間同時有兩個錄音器，兩個都要停：漏停的那個會在 session 關掉之後
   // 才觸發上傳（400），最後那幾秒就永久消失了
+  // 下一段若已提早開錄，先在「現在」切一刀：兩顆同時停，onstop 時已經分不出
+  // 誰在等誰，重疊的那十幾秒會在兩段各出現一次
+  if (waitingSegment()) cutSegment(liveNow(), false);
   liveRecorders.slice().forEach(r => { if (r.state !== "inactive") r.stop(); });
+  stopSegmenter();
   releaseLiveStreams();  // 關掉麥克風、系統音源與混音器
 
   // 等所有音訊段上傳完成（含最後一段），最多等 3 分鐘

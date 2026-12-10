@@ -12,6 +12,7 @@
     setup       全域初始化：日期、會議種類、功能勾選、本次專用詞彙
     speakers    行首「XXX：」算不算講者（純函式，node 可直接測）
     audioguide  收音防護：依平台給說明、新裝置偵測、系統音源靜音（純函式）
+    segmenter   即時聆聽在說話停頓處切段（純函式）
     groupinvite 群組角色名稱、邀請信 Gmail 草稿網址（純函式）
     groups      工作區切換（個人／群組）、群組管理與邀請
     bubbles     逐字稿切泡泡（純函式）
@@ -37,6 +38,7 @@ import "./router.js";
 import "./setup.js";
 import "./speakers.js";
 import "./audioguide.js";
+import "./segmenter.js";
 import "./groupinvite.js";
 import "./bubbles.js";
 import "./transcript.js";
