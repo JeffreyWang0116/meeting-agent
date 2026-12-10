@@ -64,10 +64,16 @@ def test_without_segment_info_only_audio_and_task_line(tmp_path):
 
 def test_system_instruction_states_the_time_base_example_and_silence_rule():
     assert "從 0:00 起算" in _TRANSCRIBE_PROMPT
-    assert "換人說話就換新的一行" in _TRANSCRIBE_PROMPT
+    assert "換人說話也一定換新的一行" in _TRANSCRIBE_PROMPT
     assert "靜音" in _TRANSCRIBE_PROMPT
     # 完整範例：三行都照輸出格式
     assert "[0:03] 講者A：" in _TRANSCRIBE_PROMPT and "[0:15] 講者A：" in _TRANSCRIBE_PROMPT
+
+
+def test_one_speaker_talking_long_still_gets_one_line_per_sentence():
+    """「換人就換行」被讀成「沒換人就不換行」：實測一個人講一分鐘，整段寫成一行、
+    只有一個時間戳，重點跳轉與時間軸就沒有用了。要明講每句各自一行。"""
+    assert "每句各自一行、各自標時間" in _TRANSCRIBE_PROMPT
 
 
 def test_transcript_tail_is_converted_to_the_segment_time_base():
